@@ -1,0 +1,136 @@
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+body {
+  margin: 0;
+  padding: 10px 8px;
+  color: var(--vscode-sideBar-foreground, var(--vscode-foreground));
+  background: var(--vscode-sideBar-background);
+  font: var(--vscode-font-size) var(--vscode-font-family);
+}
+
+button, input { color: inherit; font: inherit; }
+button { cursor: pointer; }
+button:focus-visible, input:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: -1px;
+}
+
+#search {
+  width: 100%;
+  min-width: 0;
+  margin-bottom: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--vscode-input-border, transparent);
+  border-radius: 3px;
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+}
+#search::placeholder { color: var(--vscode-input-placeholderForeground); }
+#projects { list-style: none; padding: 0; margin: 0; }
+
+.project {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto auto;
+  align-items: center;
+  gap: 2px;
+  margin-bottom: 3px;
+  padding-right: 3px;
+  border-left: 2px solid transparent;
+  border-radius: 3px;
+}
+.project:hover { background: var(--vscode-list-hoverBackground); }
+.project.active {
+  border-left-color: var(--vscode-focusBorder);
+  background: var(--vscode-list-inactiveSelectionBackground);
+  color: var(--vscode-list-inactiveSelectionForeground, inherit);
+}
+
+.select {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  padding: 7px 6px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+}
+.folder {
+  position: relative;
+  width: 14px;
+  height: 10px;
+  border: 1px solid currentColor;
+  border-radius: 2px;
+}
+.folder::before {
+  position: absolute;
+  left: -1px;
+  top: -4px;
+  width: 6px;
+  height: 4px;
+  border: 1px solid currentColor;
+  border-bottom: 0;
+  border-radius: 2px 2px 0 0;
+  content: '';
+}
+.details { min-width: 0; }
+.name, .path { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.name { font-weight: 600; }
+.path { margin-top: 2px; color: var(--vscode-descriptionForeground); font-size: 0.85em; }
+
+.icon {
+  display: grid;
+  place-items: center;
+  width: 25px;
+  height: 25px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--vscode-icon-foreground, inherit);
+}
+.icon:hover { background: var(--vscode-toolbar-hoverBackground); }
+.terminal { font: 600 13px var(--vscode-editor-font-family, monospace); }
+.terminal.open { color: var(--vscode-terminal-ansiGreen, var(--vscode-foreground)); }
+.remove { font-size: 17px; }
+.remove:not(:focus-visible) { visibility: hidden; }
+.project:hover .remove, .project:focus-within .remove { visibility: visible; }
+
+#empty, #no-results { color: var(--vscode-descriptionForeground); padding: 0 4px; }
+#empty p { line-height: 1.45; }
+#add {
+  padding: 5px 10px;
+  color: var(--vscode-button-foreground);
+  background: var(--vscode-button-background);
+  border: 1px solid var(--vscode-button-border, transparent);
+  border-radius: 3px;
+}
+#add:hover { background: var(--vscode-button-hoverBackground); }
+
+#project-detail section {
+  border-top: 1px solid var(--vscode-sideBarSectionHeader-border, var(--vscode-widget-border, transparent));
+  margin-top: 9px;
+  padding-top: 3px;
+}
+.section-header { display: flex; align-items: center; justify-content: space-between; padding: 0 3px 0 5px; }
+.section-header h2 { margin: 0; font-size: 0.93em; font-weight: 600; }
+.section-header .icon { font-size: 15px; }
+.section-status { margin: 2px 0 7px; padding-left: 5px; color: var(--vscode-descriptionForeground); }
+#terminals { list-style: none; margin: 0; padding: 0; }
+.item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  width: 100%;
+  min-height: 25px;
+  padding: 3px 5px;
+  background: transparent;
+  text-align: start;
+  border: 0;
+  border-radius: 3px;
+}
+.item:hover { background: var(--vscode-list-hoverBackground); }
+.item[aria-current='true'] { background: var(--vscode-list-inactiveSelectionBackground); }
+.item-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-item .terminal { flex: 0 0 14px; text-align: center; color: var(--vscode-icon-foreground, inherit); }

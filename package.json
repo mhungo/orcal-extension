@@ -1,0 +1,57 @@
+{
+  "name": "orcal-projects",
+  "displayName": "Orcal Projects",
+  "description": "Switch between local VS Code projects and their terminal tabs from the Explorer.",
+  "version": "0.3.1",
+  "publisher": "orcal-local",
+  "engines": { "vscode": "^1.104.0" },
+  "categories": ["Other"],
+  "main": "./out/extension.js",
+  "extensionKind": ["ui"],
+  "capabilities": {
+    "virtualWorkspaces": false,
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Project navigation is available in Restricted Mode. Terminals require a trusted workspace."
+    }
+  },
+  "contributes": {
+    "views": {
+      "explorer": [
+        { "id": "orcal.projects", "name": "Orcal Projects", "type": "webview", "icon": "media/projects.svg" }
+      ]
+    },
+    "commands": [
+      { "command": "orcal.addProject", "title": "Add Project Folders…", "category": "Orcal", "icon": "$(add)" },
+      { "command": "orcal.switchProject", "title": "Switch Project…", "category": "Orcal" },
+      { "command": "orcal.revealProject", "title": "Reveal Project in Explorer…", "category": "Orcal" },
+      { "command": "orcal.openTerminal", "title": "Open Project Terminal Tab…", "category": "Orcal" },
+      { "command": "orcal.newTerminal", "title": "New Project Terminal Tab…", "category": "Orcal" },
+      { "command": "orcal.removeProject", "title": "Remove Project from Workspace…", "category": "Orcal" },
+      { "command": "orcal.saveWorkspace", "title": "Save Project Workspace As…", "category": "Orcal", "icon": "$(save)" }
+    ],
+    "menus": {
+      "view/title": [
+        { "command": "orcal.addProject", "when": "view == orcal.projects", "group": "navigation@1" },
+        { "command": "orcal.saveWorkspace", "when": "view == orcal.projects && workbenchState != empty", "group": "navigation@2" }
+      ]
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p .",
+    "watch": "tsc -p . --watch",
+    "test": "npm run compile && node test/run.cjs",
+    "vscode:prepublish": "npm run compile",
+    "package": "vsce package --allow-missing-repository"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "1.104.0",
+    "@vscode/test-electron": "^3.1.0",
+    "@vscode/vsce": "4.1.1",
+    "typescript": "^6.0.3"
+  },
+  "overrides": {
+    "@vscode/vsce": { "minimatch": "^11.0.10" }
+  }
+}
