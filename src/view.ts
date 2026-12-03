@@ -42,7 +42,7 @@ export class ProjectsView implements vscode.WebviewViewProvider {
               'sessionId' in message ? message.sessionId : undefined);
             break;
           case 'newTerminal':
-            void vscode.commands.executeCommand('orcal.newTerminal', message.id);
+            void vscode.commands.executeCommand('orcal.newTerminal', undefined, undefined, true);
             break;
           case 'remove':
             void vscode.commands.executeCommand('orcal.removeProject', message.id);

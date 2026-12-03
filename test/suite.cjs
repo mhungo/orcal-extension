@@ -60,7 +60,7 @@ async function smokeTest() {
   const backendId = backend.uri.toString();
   const select = (id) => vscode.commands.executeCommand('orcal.switchProject', id);
   const openTerminal = (id) => vscode.commands.executeCommand('orcal.openTerminal', id);
-  const editorTerminals = () => vscode.window.tabGroups.all.flatMap(({ tabs }) => tabs)
+  const editorTerminals = () => vscode.window.tabGroups.activeTabGroup.tabs
     .filter(({ input }) => input instanceof vscode.TabInputTerminal).map(({ label }) => label).sort();
   const assertTabs = async (...terminals) => {
     const wanted = terminals.map(({ name }) => name).sort();
@@ -80,6 +80,8 @@ async function smokeTest() {
   const explorerShows = (name) => workbench(`Array.from(document.querySelectorAll('.explorer-folders-view .monaco-list-row')).some((row) => row.textContent.includes(${JSON.stringify(name)}))`);
   const projectPaneTop = () => workbench(`Array.from(document.querySelectorAll('.pane-header')).find((header) =>
     header.textContent.trim().toLowerCase().includes('orcal projects'))?.getBoundingClientRect().top`);
+  const visibleGroupCount = () => workbench(`[...document.querySelectorAll('.editor-group-container')]
+    .filter((group) => group.getBoundingClientRect().width > 0 && group.getBoundingClientRect().height > 0).length`);
   const dom = async (script) => {
     const result = await debugCommand(sidebar, 'Runtime.evaluate', {
       expression: `(() => { const view = document.querySelector('#active-frame')?.contentDocument ?? document; ${script} })()`,
@@ -153,13 +155,13 @@ async function smokeTest() {
   await eventually(async () => !await explorerShows('backend.txt'), 'Backend folder starts collapsed');
   const beforeSwitch = await eventually(projectPaneTop, 'Orcal Projects pane is visible before switching');
   await select(backendId);
-  await assertTabs(unmanaged);
+  await assertTabs();
   assert.equal(await explorerShows('backend.txt'), false, 'Terminal switching leaves the Explorer tree collapsed');
   assert.ok(Math.abs(await projectPaneTop() - beforeSwitch) <= 1, 'Switching terminal projects preserves the sidebar position');
   assert.deepEqual(await labels('#terminals .item-name'), []);
   await openTerminal(backendId);
   const backendTerminal = await eventually(() => owned(backend)[0], 'Backend terminal opened');
-  await assertTabs(backendTerminal, unmanaged);
+  await assertTabs(backendTerminal);
   const backendPid = await backendTerminal.processId;
   assert.ok(backendPid);
   assert.equal(owned(front).length, 2);
@@ -191,26 +193,49 @@ async function smokeTest() {
     'An already superseded project switch does not move terminal tabs');
   await assertTabs(frontOne, frontTwo, unmanaged);
 
-  let reverseSwitch;
-  let showedObsoleteTab = false;
-  const reversing = vscode.window.tabGroups.onDidChangeTabs(({ opened, closed }) => {
-    showedObsoleteTab ||= opened.some(({ label }) => label === backendTerminal.name);
-    if (!reverseSwitch && closed.some(({ label }) => label === frontOne.name || label === frontTwo.name)) {
-      reverseSwitch = select(frontId);
-    }
-  });
+  const before = await workbench(`(() => {
+    const panel = document.getElementById('workbench.parts.panel');
+    const editor = document.getElementById('workbench.parts.editor');
+    const heights = new Set();
+    let showedPanel = false;
+    let handle;
+    const sample = () => {
+      showedPanel ||= !panel.classList.contains('hidden') && panel.getBoundingClientRect().height > 0;
+      heights.add(editor.getBoundingClientRect().height);
+      handle = requestAnimationFrame(sample);
+    };
+    sample();
+    window.orcalEndMeasurement = () => {
+      cancelAnimationFrame(handle);
+      return { heights: [...heights], showedPanel };
+    };
+    return editor.getBoundingClientRect().height;
+  })()`);
+  const reopened = [];
+  const stableTabs = vscode.window.tabGroups.onDidChangeTabs(({ opened, closed }) => reopened.push(...opened, ...closed));
   try {
-    await select(backendId);
-    assert.ok(reverseSwitch, 'Reversed the switch while it was moving tabs');
-    await reverseSwitch;
+    for (const [id, tabs] of [[backendId, [backendTerminal]], [frontId, [frontOne, frontTwo, unmanaged]],
+      [backendId, [backendTerminal]], [frontId, [frontOne, frontTwo, unmanaged]]]) {
+      await select(id);
+      await assertTabs(...tabs);
+      await eventually(async () => await visibleGroupCount() === 1, 'Only the selected editor group is visible');
+    }
   } finally {
-    reversing.dispose();
+    stableTabs.dispose();
   }
-  assert.equal(showedObsoleteTab, false, 'An interrupted switch never shows the superseded project tab');
-  await assertTabs(frontOne, frontTwo, unmanaged);
+  assert.equal(reopened.filter(({ input }) => input instanceof vscode.TabInputTerminal).length, 0,
+    'Switching projects does not open or close existing terminal tabs');
+  assert.deepEqual(await workbench('window.orcalEndMeasurement()'), { heights: [before], showedPanel: false },
+    'Warm switches keep editor height steady and the terminal panel closed');
+
+  const backendFile = vscode.Uri.joinPath(backend.uri, 'backend.txt');
+  await vscode.commands.executeCommand('revealInExplorer', backendFile);
+  await vscode.commands.executeCommand('list.select');
+  await eventually(() => vscode.window.activeTextEditor?.document.uri.toString() === backendFile.toString() &&
+    editorTerminals().includes(backendTerminal.name), 'Native Explorer opens the file in its own project group');
 
   await select(backendId);
-  await assertTabs(backendTerminal, unmanaged);
+  await assertTabs(backendTerminal);
   assert.equal(await backendTerminal.processId, backendPid);
   assert.equal((await debugTargets()).filter(({ type }) => type === 'page').length, 1);
 
@@ -223,7 +248,7 @@ async function smokeTest() {
   const legacy = await eventually(() => owned(backend).find(({ name }) => name === legacyTitle), 'Legacy session found');
   const legacyPid = await legacy.processId;
   await select(backendId);
-  await assertTabs(backendTerminal, legacy, unmanaged);
+  await assertTabs(backendTerminal, legacy);
   await eventually(async () => (await debugTargets()).filter(({ type }) => type === 'page').length === 1,
     'Legacy terminal moved into the main window');
   assert.equal(await legacy.processId, legacyPid);
@@ -245,7 +270,7 @@ async function smokeTest() {
     const contents = await fs.readFile(vscode.workspace.workspaceFile.fsPath, 'utf8');
     return JSON.parse(contents).folders.length === 2;
   }, 'Both projects saved in the workspace file');
-  console.log('Orcal smoke test passed: project terminal groups, multiple shells, session reuse, file tree, and safe removal.');
+  console.log('Orcal smoke test passed: stable group switching, session reuse, native Explorer, and safe removal.');
 }
 
 async function run() {

@@ -1,0 +1,98 @@
+import * as vscode from 'vscode';
+import { projectKey } from './terminals';
+
+const maximize = 'workbench.action.toggleMaximizeEditorGroup';
+const focusByColumn = [
+  'First', 'Second', 'Third', 'Fourth', 'Fifth', 'Sixth', 'Seventh', 'Eighth'
+].map((ordinal) => `workbench.action.focus${ordinal}EditorGroup`);
+const focusLast = 'workbench.action.focusLastEditorGroup';
+const focusPrevious = 'workbench.action.focusPreviousGroup';
+
+export class ProjectEditorGroups {
+  // VS Code remembers populated groups across reload. These hints cover empty
+  // groups and files moved into a group while it is active.
+  private readonly columns = new Map<string, vscode.ViewColumn>();
+
+  constructor(private readonly tabProjects: () => (tab: vscode.Tab) => string | undefined) {}
+
+  async focus(group: vscode.TabGroup): Promise<void> {
+    if (!group.isActive) await this.run(this.focusCommands(group));
+  }
+
+  async show(projectId: string, openedFile?: vscode.TextEditor) {
+    const key = projectKey(projectId);
+    const { all, activeTabGroup: source } = vscode.window.tabGroups;
+    const groups = [...all].sort((a, b) => a.viewColumn - b.viewColumn);
+    const terminalProject = this.tabProjects();
+    const terminalGroups = groups.map((group) => group.tabs.map(terminalProject).find(Boolean));
+    const owners = new Map(groups.map((group, index) => [group, terminalGroups[index] ?? this.fileOwner(group)]));
+    const hinted = groups.find((group) => group.viewColumn === this.columns.get(key));
+    const target = groups.find((_, index) => terminalGroups[index] === key)
+      ?? (hinted && (owners.get(hinted) === key || !owners.get(hinted)) ? hinted : undefined)
+      ?? groups.find((group) => owners.get(group) === key)
+      ?? groups.find((group) => !group.tabs.length && ![...this.columns.values()].includes(group.viewColumn))
+      ?? (groups.length === 1 && !owners.get(source) && this.columns.size === 0 ? source : undefined);
+
+    if (openedFile && target !== source) {
+      // An Explorer click opens in the current group. Move its actual editor,
+      // preserving the existing tab and any unsaved changes.
+      if (!target) {
+        await this.createGroup(groups);
+      }
+      const destination = target?.viewColumn ?? vscode.window.tabGroups.activeTabGroup.viewColumn;
+      const currentSource = vscode.window.tabGroups.all.find((group) => group.viewColumn === source.viewColumn);
+      const name = openedFile.document.uri.toString();
+      const input = currentSource?.activeTab?.input;
+      if (currentSource && input instanceof vscode.TabInputText && input.uri.toString() === name) {
+        const commands = currentSource.isActive ? [] : this.focusCommands(currentSource);
+        await this.run([...commands, { command: 'moveActiveEditor', args: { to: 'position', by: 'group', value: destination } }, maximize]);
+      }
+    } else if (!target) {
+      await this.createGroup(groups, true);
+    } else if (target !== source) {
+      // Execute both commands inside the workbench. Activating a hidden group
+      // restores the grid first, then the second command maximizes the new group.
+      await this.run([...this.focusCommands(target), maximize]);
+    }
+
+    const column = target?.viewColumn ?? vscode.window.tabGroups.activeTabGroup.viewColumn;
+    for (const [id, previousColumn] of this.columns) {
+      if (id !== key && previousColumn === column) this.columns.delete(id);
+    }
+    this.columns.set(key, column);
+    return { column, changed: target !== source };
+  }
+
+  private fileOwner(group: vscode.TabGroup): string | undefined {
+    const entries = new Map<string, number>();
+    for (const { input } of group.tabs) {
+      if (!(input instanceof vscode.TabInputText)) continue;
+      const folder = vscode.workspace.getWorkspaceFolder(input.uri);
+      if (!folder) continue;
+      const key = projectKey(folder.uri.toString());
+      entries.set(key, (entries.get(key) ?? 0) + 1);
+    }
+    return [...entries].sort((a, b) => b[1] - a[1])[0]?.[0];
+  }
+
+  private async createGroup(groups: vscode.TabGroup[], fullSize = false): Promise<void> {
+    const last = groups.at(-1)!;
+    await this.run([
+      ...(last.isActive ? [] : [focusLast]),
+      'workbench.action.newGroupRight',
+      ...(fullSize ? [maximize] : [])
+    ]);
+  }
+
+  private focusCommands(target: vscode.TabGroup): string[] {
+    const column = target.viewColumn;
+    const command = focusByColumn[column - 1];
+    if (command) return [command];
+    const last = Math.max(...vscode.window.tabGroups.all.map((group) => group.viewColumn));
+    return [focusLast, ...Array.from({ length: last - column }, () => focusPrevious)];
+  }
+
+  private async run(commands: Array<string | { command: string; args: object }>): Promise<void> {
+    await vscode.commands.executeCommand('runCommands', { commands });
+  }
+}

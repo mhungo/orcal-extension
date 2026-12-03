@@ -110,11 +110,8 @@ export class Projects {
     if (!document) {
       return false;
     }
-    const openGroup = vscode.window.tabGroups.all.find(({ tabs }) =>
-      tabs.some(({ input }) => input instanceof vscode.TabInputText && input.uri.toString() === last)
-    );
     await vscode.window.showTextDocument(document, {
-      viewColumn: openGroup?.viewColumn ?? vscode.ViewColumn.One,
+      viewColumn: vscode.window.tabGroups.activeTabGroup.viewColumn,
       preserveFocus,
       preview: false
     });

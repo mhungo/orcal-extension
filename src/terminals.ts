@@ -6,6 +6,8 @@ const projectTag = 'ORCAL_PROJECT_ID';
 const sessionTag = 'ORCAL_TERMINAL_ID';
 const stateKey = 'orcal.terminalSessions';
 
+export const projectKey = (id: string) => createHash('sha256').update(id).digest('hex');
+
 interface TerminalRecord {
   id: string;
   project: string;
@@ -22,7 +24,6 @@ export class ProjectTerminals {
   private records: TerminalRecord[];
   private readonly recent = new Map<string, string>();
   private readonly recovered = new WeakMap<vscode.Terminal, { record: TerminalRecord; restoreName: boolean }>();
-  private panelPendingClose = false;
 
   constructor(private readonly state: vscode.Memento) {
     this.records = state.get<TerminalRecord[]>(stateKey, []);
@@ -77,60 +78,66 @@ export class ProjectTerminals {
     await this.state.update(stateKey, this.records);
   }
 
-  async showProject(projectId: string | undefined, isCurrent = () => true): Promise<void> {
-    const project = projectId && this.projectKey(projectId);
-    const sessions = this.live();
-    let usedPanel = this.panelPendingClose;
+  tabProjects(): (tab: vscode.Tab) => string | undefined {
+    const sessions = new Map(this.live().map((session) => [session.terminal.name, session]));
+    return (tab) => {
+      if (!(tab.input instanceof vscode.TabInputTerminal)) return;
+      const session = sessions.get(tab.label);
+      if (session && !this.isStandalone(session, tab.group)) return session.record.project;
+    };
+  }
+
+  async restoreProject(
+    projectId: string,
+    destination: vscode.ViewColumn,
+    focusGroup: (group: vscode.TabGroup) => Promise<void>,
+    isCurrent = () => true
+  ): Promise<vscode.ViewColumn> {
+    const sessions = this.forProject(projectId);
+    let usedPanel = false;
     try {
-      await this.saveRecords(sessions.map(({ record }) => record));
       for (const { record, terminal } of sessions) {
-        if (!isCurrent()) return;
+        if (!isCurrent()) break;
         const recovered = this.recovered.get(terminal);
-        if (!recovered?.restoreName) {
-          continue;
-        }
-        if (terminal.name !== record.name) {
+        if (recovered?.restoreName && terminal.name !== record.name) {
+          usedPanel ||= !this.editorGroup(terminal);
           terminal.show(true);
           if (await this.waitFor(terminal, () => vscode.window.activeTerminal === terminal, 'recover the session')) {
             await vscode.commands.executeCommand('workbench.action.terminal.renameWithArg', { name: record.name });
             await this.waitFor(terminal, () => terminal.name === record.name, 'restore the terminal name', true);
-            usedPanel ||= !this.editorGroup(terminal);
           }
         }
-        recovered.restoreName = false;
-      }
-      for (const { record, terminal } of sessions) {
-        if (!isCurrent()) return;
-        const group = this.editorGroup(terminal);
-        // v0.1.0 used a dedicated auxiliary window for each terminal.
-        const legacyWindow = record.id.startsWith('legacy:') && !terminal.creationOptions.location &&
-          group && group.viewColumn !== vscode.ViewColumn.One && group.tabs.length === 1;
-        if (group && record.project !== project) {
+        if (recovered) recovered.restoreName = false;
+        if (!isCurrent()) break;
+        if (!vscode.window.terminals.includes(terminal)) continue;
+        if (!this.editorGroup(terminal)) {
+          // Older versions parked inactive shells in the panel. Move them only
+          // on their first visit and keep the resulting editor tabs in place.
           usedPanel = true;
-          await this.move(terminal, false);
-        } else if (legacyWindow) {
-          await this.moveLegacyWindow(terminal);
+          await this.moveFromPanel(terminal);
         }
-      }
-      const toShow = sessions.filter(({ record, terminal }) => record.project === project &&
-        vscode.window.terminals.includes(terminal) && !this.editorGroup(terminal));
-      if (toShow.length && isCurrent()) {
-        usedPanel = true;
-        if (vscode.window.tabGroups.activeTabGroup.viewColumn !== vscode.ViewColumn.One) {
-          await vscode.commands.executeCommand('workbench.action.focusFirstEditorGroup');
-        }
-        for (const { terminal } of toShow) {
-          if (!isCurrent()) return;
-          await this.move(terminal, true);
+        const source = this.editorGroup(terminal);
+        if (source && source.viewColumn !== destination) {
+          if (this.isStandalone({ record, terminal }, source)) {
+            await this.moveLegacyWindow(terminal, destination);
+          } else {
+            await focusGroup(source);
+            destination = await this.moveEditorTerminal(terminal, destination);
+          }
         }
       }
     } finally {
-      // A newer selection will finish the layout. Keep one panel transition across the burst.
-      this.panelPendingClose = usedPanel && !isCurrent();
-      if (usedPanel && !this.panelPendingClose) {
+      if (usedPanel) {
         await vscode.commands.executeCommand('workbench.action.closePanel');
       }
     }
+    return destination;
+  }
+
+  private isStandalone({ record, terminal }: LiveTerminal, group: vscode.TabGroup): boolean {
+    // Orcal 0.1.0 used separate windows, which appear after the main editor groups.
+    return record.id.startsWith('legacy:') && !terminal.creationOptions.location &&
+      group.viewColumn !== vscode.ViewColumn.One && group.tabs.length === 1;
   }
 
   async open(folder: vscode.WorkspaceFolder, options: { create?: boolean; sessionId?: string } = {}): Promise<void> {
@@ -147,7 +154,7 @@ export class ProjectTerminals {
       throw new Error('The project folder is no longer in this workspace.');
     }
 
-    const project = this.projectKey(folder.uri.toString());
+    const project = projectKey(folder.uri.toString());
     const prefix = `${folder.name} · Orcal`;
     const usedNames = new Set([...this.records.map(({ name }) => name), ...vscode.window.terminals.map(({ name }) => name)]);
     let number = 1;
@@ -160,7 +167,7 @@ export class ProjectTerminals {
       name: record.name,
       cwd: folder.uri,
       env: { [projectTag]: project, [sessionTag]: record.id },
-      location: { viewColumn: vscode.ViewColumn.One }
+      location: { viewColumn: vscode.window.tabGroups.activeTabGroup.viewColumn }
     });
     this.rememberFocus(terminal);
     terminal.show();
@@ -170,8 +177,14 @@ export class ProjectTerminals {
 
   focus(projectId: string, sessionId?: string): boolean {
     const sessions = this.forProject(projectId);
-    const preferred = sessionId ?? this.recent.get(this.projectKey(projectId));
-    const session = sessions.find(({ record }) => record.id === preferred) ?? (sessionId ? undefined : sessions.at(-1));
+    const active = vscode.window.tabGroups.activeTabGroup.activeTab;
+    const preferred = sessionId ?? this.recent.get(projectKey(projectId));
+    const activeSession = active?.input instanceof vscode.TabInputTerminal
+      ? sessions.find(({ terminal }) => terminal.name === active.label)
+      : undefined;
+    const session = sessionId
+      ? sessions.find(({ record }) => record.id === sessionId)
+      : activeSession ?? sessions.find(({ record }) => record.id === preferred) ?? sessions.at(-1);
     if (!session) {
       return false;
     }
@@ -180,36 +193,52 @@ export class ProjectTerminals {
     return true;
   }
 
-  private async move(terminal: vscode.Terminal, toEditor: boolean): Promise<void> {
+  private async moveFromPanel(terminal: vscode.Terminal): Promise<void> {
     // Let the initial pty attach before moving its xterm container.
     await this.processId(terminal);
-    if (!vscode.window.terminals.includes(terminal) || !!this.editorGroup(terminal) === toEditor) {
+    if (!vscode.window.terminals.includes(terminal) || this.editorGroup(terminal)) {
       return;
     }
-    const isActive = () => vscode.window.activeTerminal === terminal &&
-      (toEditor || this.editorGroup(terminal)?.activeTab?.label === terminal.name);
-    if (toEditor || !isActive()) {
-      terminal.show(true);
-      if (!await this.waitFor(terminal, isActive, 'activate the session')) {
-        return;
-      }
-    }
-    if (!!this.editorGroup(terminal) === toEditor) {
+    terminal.show(true);
+    if (!await this.waitFor(terminal, () => vscode.window.activeTerminal === terminal, 'activate the session') ||
+      this.editorGroup(terminal)) {
       return;
     }
-    await vscode.commands.executeCommand(toEditor ? 'workbench.action.terminal.moveToEditor' : 'workbench.action.terminal.moveToTerminalPanel');
-    await this.waitFor(terminal, () => !!this.editorGroup(terminal) === toEditor, 'move the terminal tab');
+    await vscode.commands.executeCommand('workbench.action.terminal.moveToEditor');
+    await this.waitFor(terminal, () => !!this.editorGroup(terminal), 'move the terminal tab');
   }
 
-  private async moveLegacyWindow(terminal: vscode.Terminal): Promise<void> {
+  private async moveLegacyWindow(terminal: vscode.Terminal, destination: vscode.ViewColumn): Promise<void> {
+    const source = this.editorGroup(terminal)?.viewColumn;
     terminal.show();
     if (await this.waitFor(terminal, () => {
       const active = vscode.window.tabGroups.activeTabGroup;
       return vscode.window.activeTerminal === terminal && active.activeTab?.input instanceof vscode.TabInputTerminal &&
         active.activeTab.label === terminal.name && active.tabs.length === 1;
     }, 'focus the standalone terminal')) {
-      await vscode.commands.executeCommand('moveActiveEditor', { to: 'position', by: 'group', value: 1 });
+      await vscode.commands.executeCommand('moveActiveEditor', { to: 'position', by: 'group', value: destination });
+      await this.waitFor(terminal, () => this.editorGroup(terminal)?.viewColumn === destination, 'move the standalone terminal');
+      const empty = vscode.window.tabGroups.all.find((group) => group.viewColumn === source && !group.tabs.length);
+      if (empty) await vscode.window.tabGroups.close(empty);
     }
+  }
+
+  private async moveEditorTerminal(terminal: vscode.Terminal, destination: vscode.ViewColumn): Promise<vscode.ViewColumn> {
+    terminal.show(true);
+    if (await this.waitFor(terminal, () => {
+      const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
+      return tab?.input instanceof vscode.TabInputTerminal && tab.label === terminal.name &&
+        vscode.window.activeTerminal === terminal;
+    }, 'focus the terminal tab')) {
+      await vscode.commands.executeCommand('runCommands', {
+        commands: [
+          { command: 'moveActiveEditor', args: { to: 'position', by: 'group', value: destination } },
+          'workbench.action.toggleMaximizeEditorGroup'
+        ]
+      });
+      return vscode.window.tabGroups.activeTabGroup.viewColumn;
+    }
+    return destination;
   }
 
   private waitFor(terminal: vscode.Terminal, condition: () => boolean, action: string, watchName = false): Promise<boolean> {
@@ -254,7 +283,7 @@ export class ProjectTerminals {
   }
 
   private forProject(projectId: string): LiveTerminal[] {
-    const project = this.projectKey(projectId);
+    const project = projectKey(projectId);
     return this.live().filter(({ record }) => record.project === project);
   }
 
@@ -263,10 +292,6 @@ export class ProjectTerminals {
       const record = this.identify(terminal);
       return record ? [{ record, terminal }] : [];
     });
-  }
-
-  private projectKey(id: string): string {
-    return createHash('sha256').update(id).digest('hex');
   }
 
   private identify(terminal: vscode.Terminal): TerminalRecord | undefined {
