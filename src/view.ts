@@ -29,6 +29,8 @@ export class ProjectsView implements vscode.WebviewViewProvider {
         this.refresh();
       } else if (message.type === 'add') {
         void vscode.commands.executeCommand('orcal.addProject');
+      } else if (message.type === 'showHidden') {
+        void vscode.commands.executeCommand('orcal.showHiddenProjects');
       } else if ('id' in message && typeof message.id === 'string') {
         switch (message.type) {
           case 'switch':
@@ -41,11 +43,16 @@ export class ProjectsView implements vscode.WebviewViewProvider {
             void vscode.commands.executeCommand('orcal.openTerminal', message.id,
               'sessionId' in message ? message.sessionId : undefined);
             break;
+          case 'terminalActions':
+            if ('sessionId' in message && typeof message.sessionId === 'string') {
+              void vscode.commands.executeCommand('orcal.terminalActions', message.id, message.sessionId);
+            }
+            break;
           case 'newTerminal':
             void vscode.commands.executeCommand('orcal.newTerminal', undefined, undefined, true);
             break;
-          case 'remove':
-            void vscode.commands.executeCommand('orcal.removeProject', message.id);
+          case 'actions':
+            void vscode.commands.executeCommand('orcal.projectActions', message.id);
             break;
         }
       }
@@ -78,7 +85,9 @@ export class ProjectsView implements vscode.WebviewViewProvider {
     <button id="add" type="button">Add Project Folders</button>
   </section>
   <p id="no-results" role="status" hidden>No matching projects</p>
+  <button id="show-hidden" type="button" hidden>Show hidden projects</button>
   <div id="project-detail" hidden>
+    <p id="hidden-active" class="section-status" hidden></p>
     <section aria-labelledby="terminals-heading">
       <header class="section-header">
         <h2 id="terminals-heading">Terminals</h2>
@@ -97,14 +106,22 @@ export class ProjectsView implements vscode.WebviewViewProvider {
       return;
     }
     const active = this.projects.activeId;
-    const projects = this.projects.folders.map(({ name, uri }) => ({
-      id: uri.toString(),
-      name,
-      path: uri.fsPath,
-      hasTerminal: this.terminals.list(uri.toString()).length > 0
-    }));
+    const projects = this.projects.visibleFolders.map((folder) => {
+      const { name, uri } = folder;
+      const id = uri.toString();
+      return {
+        id, name, path: uri.fsPath, disambiguation: this.projects.disambiguation(folder), color: this.projects.color(id),
+        pinned: this.projects.isPinned(id),
+        sessionCount: this.terminals.list(id).filter(({ status }) => status !== 'unavailable').length
+      };
+    });
     const sessions = active ? this.terminals.list(active) : [];
-    const state = { type: 'state', active, projects, sessions };
+    const hidden = this.projects.hiddenFolders;
+    const hiddenActive = hidden.find(({ uri }) => uri.toString() === active)?.name;
+    const state = {
+      type: 'state', active, projects, sessions, hiddenCount: hidden.length, hiddenActive, compact: this.projects.compact,
+      activeName: this.projects.find(active)?.name, activeColor: active ? this.projects.color(active) : undefined
+    };
     const snapshot = JSON.stringify(state);
     if (snapshot !== this.lastSnapshot) {
       this.lastSnapshot = snapshot;

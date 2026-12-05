@@ -55,9 +55,10 @@ async function debugCommand(target, method, params) {
 }
 
 async function smokeTest() {
-  const [front, backend] = vscode.workspace.workspaceFolders;
+  const [front, backend, tools] = vscode.workspace.workspaceFolders;
   const frontId = front.uri.toString();
   const backendId = backend.uri.toString();
+  const toolsId = tools.uri.toString();
   const select = (id) => vscode.commands.executeCommand('orcal.switchProject', id);
   const openTerminal = (id) => vscode.commands.executeCommand('orcal.openTerminal', id);
   const editorTerminals = () => vscode.window.tabGroups.activeTabGroup.tabs
@@ -78,8 +79,25 @@ async function smokeTest() {
   const main = (await debugTargets()).find(({ type, url }) => type === 'page' && url.endsWith('/workbench.html'));
   const workbench = async (expression) => (await debugCommand(main, 'Runtime.evaluate', { expression, returnByValue: true })).result.value;
   const explorerShows = (name) => workbench(`Array.from(document.querySelectorAll('.explorer-folders-view .monaco-list-row')).some((row) => row.textContent.includes(${JSON.stringify(name)}))`);
-  const projectPaneTop = () => workbench(`Array.from(document.querySelectorAll('.pane-header')).find((header) =>
-    header.textContent.trim().toLowerCase().includes('orcal projects'))?.getBoundingClientRect().top`);
+  const projectPaneTop = () => workbench(`document.getElementById('workbench.parts.sidebar')
+    ?.querySelector('.pane-body')?.getBoundingClientRect().top`);
+  const fileRows = (expression) => workbench(`(() => {
+    const rows = [...document.getElementById('workbench.parts.auxiliarybar')
+      .querySelectorAll('.monaco-list-row .label-name')];
+    ${expression}
+  })()`);
+  const fileNames = () => fileRows('return rows.map((row) => row.textContent)');
+  const clickFile = async (name) => {
+    const point = await eventually(() => fileRows(`
+      const row = rows.find((item) => item.textContent === ${JSON.stringify(name)});
+      if (!row) return;
+      const rect = row.getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    `), `Found ${name} in Project Files`);
+    for (const type of ['mousePressed', 'mouseReleased']) {
+      await debugCommand(main, 'Input.dispatchMouseEvent', { type, ...point, button: 'left', clickCount: 1 });
+    }
+  };
   const visibleGroupCount = () => workbench(`[...document.querySelectorAll('.editor-group-container')]
     .filter((group) => group.getBoundingClientRect().width > 0 && group.getBoundingClientRect().height > 0).length`);
   const dom = async (script) => {
@@ -99,15 +117,50 @@ async function smokeTest() {
       target.click(); return true;
     `), `Clicked ${label ?? selector}`);
   };
-  await eventually(async () => (await labels('#projects .name')).length === 2, 'Sidebar rendered both projects');
-  assert.equal(await dom(`return view.getElementById('files') === null;`), true);
-  await vscode.commands.executeCommand('revealInExplorer', front.uri);
-  await vscode.commands.executeCommand('list.collapse');
-  await eventually(async () => !await explorerShows('src'), 'Frontend folder starts collapsed');
+  const activeProject = () => dom("return view.querySelector('#projects .active .name')?.textContent;");
+  const width = (part) => workbench(`document.getElementById('workbench.parts.${part}').getBoundingClientRect().width`);
+  const pressKey = async (key, windowsVirtualKeyCode) => {
+    for (const type of ['keyDown', 'keyUp']) {
+      await debugCommand(main, 'Input.dispatchKeyEvent', { type, key, code: key, windowsVirtualKeyCode });
+    }
+  };
+  const pressEnter = () => pressKey('Enter', 13);
+  const typeInPicker = (text) => debugCommand(main, 'Input.insertText', { text });
+  const pickerText = (text) => eventually(() => workbench(
+    `document.querySelector('.quick-input-widget')?.getBoundingClientRect().height > 0 &&
+      document.querySelector('.quick-input-widget')?.textContent.includes(${JSON.stringify(text)})`
+  ), `Quick Pick shows ${text}`);
+  const quickPickFocus = (name) => eventually(() => workbench(
+    `document.querySelector('.quick-input-widget .monaco-list-row.focused')?.textContent.includes(${JSON.stringify(name)})`
+  ), `Quick Pick focused ${name}`);
+  const chooseQuickPick = async (name) => {
+    const point = await eventually(() => workbench(`(() => {
+      const row = [...document.querySelectorAll('.quick-input-widget .monaco-list-row')]
+        .find((item) => item.querySelector('.label-name')?.textContent.trim() === ${JSON.stringify(name)});
+      const rect = row?.getBoundingClientRect();
+      if (rect?.width && rect.height) return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    })()`), `Quick Pick offered ${name}`);
+    for (const type of ['mousePressed', 'mouseReleased']) {
+      await debugCommand(main, 'Input.dispatchMouseEvent', { type, ...point, button: 'left', clickCount: 1 });
+    }
+  };
+  await eventually(async () => (await labels('#projects .name')).length === 3, 'Sidebar rendered three projects');
+  const projectSwatches = () => dom(`return [...view.querySelectorAll('.project-swatch')].map((dot) =>
+    view.defaultView.getComputedStyle(dot).backgroundColor);`);
+  const originalSwatches = await eventually(async () => {
+    const colors = await projectSwatches();
+    return colors.length === 3 && new Set(colors).size === 3 && colors;
+  }, 'Three projects receive visibly distinct colors');
+  await click('#projects .project:first-child [data-action="actions"]');
+  await chooseQuickPick('Change Project Color…');
+  await chooseQuickPick('Amber');
+  await eventually(async () => (await projectSwatches())[0] !== originalSwatches[0], 'Changed the frontend project color');
+  const frontendColor = (await projectSwatches())[0];
   const paneTop = await eventually(projectPaneTop, 'Orcal Projects pane is visible');
   await click('#projects [data-action="switch"]', front.name);
   await select(frontId);
-  assert.equal(await explorerShows('src'), false, 'Switching projects leaves the folder collapsed');
+  await eventually(async () => (await fileNames()).includes('src'), 'Selected frontend files appear in the secondary sidebar');
+  assert.ok(!(await fileNames()).includes('backend.txt'), 'No backend files appear in the frontend tree');
   assert.ok(Math.abs(await projectPaneTop() - paneTop) <= 1, 'The project selector stays in place');
 
   const nested = vscode.Uri.joinPath(front.uri, 'src', 'frontend.txt');
@@ -120,17 +173,44 @@ async function smokeTest() {
       }
     }
   });
-  await click('#projects [data-action="reveal"]');
-  await eventually(() => explorerShows('src'), 'The folder button expands the project in the built-in Explorer');
-  await vscode.commands.executeCommand('revealInExplorer', nested);
-  await eventually(async () => decorated && await explorerShows('frontend.txt'), 'Explorer requested the extension decoration for the file');
+  await clickFile('src');
+  await eventually(async () => decorated && (await fileNames()).includes('frontend.txt'), 'Project Files uses extension decorations');
   decorations.dispose();
-  await vscode.commands.executeCommand('list.select');
-  await eventually(() => vscode.window.activeTextEditor?.document.uri.toString() === nested.toString(), 'Native Explorer opened the nested file');
+  await clickFile('frontend.txt');
+  await eventually(() => vscode.window.activeTextEditor?.document.uri.toString() === nested.toString(), 'Project Files opens a nested file in the editor');
+  const justAdded = path.join(front.uri.fsPath, 'added.txt');
+  await fs.writeFile(justAdded, 'created after opening Project Files');
+  await eventually(async () => (await fileNames()).includes('added.txt'), 'Project Files refreshes when a file is created');
+  await fs.unlink(justAdded);
+  await eventually(async () => !(await fileNames()).includes('added.txt'), 'Project Files refreshes when a file is deleted');
+
+  const create = vscode.commands.executeCommand('orcal.newProjectFile');
+  await pickerText('New File');
+  await typeInPicker('notes.txt');
+  await pressEnter();
+  await create;
+  const notes = vscode.Uri.joinPath(front.uri, 'notes.txt');
+  await eventually(() => vscode.window.activeTextEditor?.document.uri.toString() === notes.toString(),
+    'New File opens the file in its project');
+  const rename = vscode.commands.executeCommand('orcal.renameProjectFile', { root: front.uri, uri: notes, directory: false });
+  await pickerText('Rename');
+  await typeInPicker('review-notes.txt');
+  await pressEnter();
+  await rename;
+  await eventually(async () => (await fileNames()).includes('review-notes.txt'), 'Project tree reflects renamed file');
+  assert.equal(await fs.readFile(path.join(front.uri.fsPath, 'review-notes.txt'), 'utf8'), '');
+  const search = vscode.commands.executeCommand('orcal.findProjectFile');
+  await pickerText('Find File in');
+  await typeInPicker('frontend');
+  await quickPickFocus('frontend.txt');
+  await pressEnter();
+  await search;
+  await eventually(() => vscode.window.activeTextEditor?.document.uri.toString() === nested.toString(), 'Project file picker opens matching file');
+  await vscode.commands.executeCommand('orcal.revealActiveProjectFile');
+  await eventually(() => fileRows(`return rows.some((row) => row.textContent === 'frontend.txt' &&
+    row.closest('.monaco-list-row').getAttribute('aria-selected') === 'true');`), 'Reveal selects the active file in Project Files');
 
   await vscode.window.showTextDocument(vscode.workspace.workspaceFile, { preview: false });
-  await vscode.commands.executeCommand('revealInExplorer', front.uri);
-  await vscode.commands.executeCommand('list.collapse');
   const beforeRestore = await eventually(projectPaneTop, 'Orcal Projects is visible before restoring a file');
   await click('#projects [data-action="switch"]', front.name);
   await eventually(() => vscode.window.activeTextEditor?.document.uri.toString() === nested.toString(), 'Switching restores the last file');
@@ -138,25 +218,51 @@ async function smokeTest() {
 
   await click('#new-terminal');
   await eventually(() => owned(front).length === 1, 'First frontend terminal opened');
+  await vscode.window.showTextDocument(nested, { preview: false });
   await click('#new-terminal');
   await eventually(() => owned(front).length === 2, 'Second frontend terminal opened');
   const [frontOne, frontTwo] = owned(front);
   assert.notEqual(frontOne.creationOptions.env.ORCAL_TERMINAL_ID, frontTwo.creationOptions.env.ORCAL_TERMINAL_ID);
   await assertTabs(frontOne, frontTwo);
+  const tabLabels = () => vscode.window.tabGroups.activeTabGroup.tabs.map((tab) => tab.label);
+  const terminalsFirst = () => [frontOne.name, frontTwo.name].every((name) => tabLabels().slice(0, 2).includes(name));
+  await eventually(terminalsFirst, 'Terminal tabs opened around a file are grouped before the file tabs');
+  const colors = await eventually(async () => {
+    const values = await workbench(`[...document.querySelectorAll('.editor-group-container.active .tab .terminal-tab')]
+      .map((node) => getComputedStyle(node, '::before').color)`);
+    return values.length >= 2 && values[0] !== values[1] && values;
+  }, 'VS Code paints separate terminal icon colors');
+  assert.notEqual(colors[0], colors[1]);
+  await vscode.window.showTextDocument(nested, { preview: false });
+  await vscode.commands.executeCommand('moveActiveEditor', { to: 'position', by: 'tab', value: 2 });
+  await eventually(() => terminalsFirst() &&
+    vscode.window.activeTextEditor?.document.uri.toString() === nested.toString(),
+  'A file inserted between terminals returns after them and remains focused');
   await click('#terminals [data-action="terminal"]', frontOne.name);
   await eventually(() => vscode.window.tabGroups.activeTabGroup.activeTab?.label === frontOne.name, 'Focused an individual frontend terminal');
+  const colorPid = await frontOne.processId;
+  const colorAction = vscode.commands.executeCommand('orcal.terminalActions', frontId, frontOne.creationOptions.env.ORCAL_TERMINAL_ID);
+  await chooseQuickPick('Change Terminal Color…');
+  await chooseQuickPick('Yellow');
+  await colorAction;
+  await eventually(() => workbench(`!!document.querySelector('.editor-group-container.active .tab.active .terminal-icon-terminal_ansiYellow')`),
+    'Changed the color of a running terminal tab');
+  assert.equal(await frontOne.processId, colorPid);
   const unmanaged = vscode.window.createTerminal({ name: 'Independent shell', location: { viewColumn: vscode.ViewColumn.One } });
   await assertTabs(frontOne, frontTwo, unmanaged);
 
   const frontPids = await Promise.all([frontOne.processId, frontTwo.processId]);
   assert.ok(frontPids.every(Boolean));
-  await vscode.commands.executeCommand('revealInExplorer', backend.uri);
-  await vscode.commands.executeCommand('list.collapse');
-  await eventually(async () => !await explorerShows('backend.txt'), 'Backend folder starts collapsed');
   const beforeSwitch = await eventually(projectPaneTop, 'Orcal Projects pane is visible before switching');
   await select(backendId);
   await assertTabs();
-  assert.equal(await explorerShows('backend.txt'), false, 'Terminal switching leaves the Explorer tree collapsed');
+  await eventually(async () => (await fileNames()).includes('backend.txt'), 'Project Files follows the new selection');
+  assert.equal((await projectSwatches())[0], frontendColor, 'Switching projects keeps the saved project color');
+  await eventually(() => workbench(`[...document.querySelectorAll('.statusbar-item')]
+    .some((item) => item.textContent.includes(${JSON.stringify(backend.name)}))`), 'Status bar shows the current project');
+  await eventually(() => dom(`return view.getElementById('terminals-heading').textContent.includes(${JSON.stringify(backend.name)});`),
+    'The terminal section labels its owning project');
+  assert.ok(!(await fileNames()).some((name) => ['src', 'frontend.txt'].includes(name)), 'Frontend files are absent from the backend tree');
   assert.ok(Math.abs(await projectPaneTop() - beforeSwitch) <= 1, 'Switching terminal projects preserves the sidebar position');
   assert.deepEqual(await labels('#terminals .item-name'), []);
   await openTerminal(backendId);
@@ -165,6 +271,12 @@ async function smokeTest() {
   const backendPid = await backendTerminal.processId;
   assert.ok(backendPid);
   assert.equal(owned(front).length, 2);
+  const backendColumn = vscode.window.tabGroups.activeTabGroup.viewColumn;
+  await openTerminal(toolsId);
+  const toolsTerminal = await eventually(() => owned(tools)[0], 'Tools terminal opened');
+  await assertTabs(toolsTerminal);
+  const toolsPid = await toolsTerminal.processId;
+  assert.ok(toolsPid);
 
   for (const [index, [folder, terminal]] of [[front, frontOne], [front, frontTwo], [backend, backendTerminal]].entries()) {
     const filename = `.orcal-cwd-${index}`;
@@ -181,7 +293,7 @@ async function smokeTest() {
   await assertTabs(frontOne, frontTwo, unmanaged);
   assert.deepEqual(await Promise.all([frontOne.processId, frontTwo.processId]), frontPids);
   await eventually(async () => (await labels('#terminals .item-name')).length === 2, 'Both frontend sessions are listed again');
-  await eventually(() => explorerShows('frontend.txt'), 'The Explorer kept the expanded folder on return');
+  await eventually(async () => (await fileNames()).includes('frontend.txt'), 'Project Files restores the expanded folder on return');
   const movedTabs = [];
   const changed = vscode.window.tabGroups.onDidChangeTabs(({ opened, closed }) => movedTabs.push(...opened, ...closed));
   try {
@@ -214,8 +326,8 @@ async function smokeTest() {
   const reopened = [];
   const stableTabs = vscode.window.tabGroups.onDidChangeTabs(({ opened, closed }) => reopened.push(...opened, ...closed));
   try {
-    for (const [id, tabs] of [[backendId, [backendTerminal]], [frontId, [frontOne, frontTwo, unmanaged]],
-      [backendId, [backendTerminal]], [frontId, [frontOne, frontTwo, unmanaged]]]) {
+    for (const [id, tabs] of [[backendId, [backendTerminal]], [toolsId, [toolsTerminal]],
+      [frontId, [frontOne, frontTwo, unmanaged]], [backendId, [backendTerminal]], [frontId, [frontOne, frontTwo, unmanaged]]]) {
       await select(id);
       await assertTabs(...tabs);
       await eventually(async () => await visibleGroupCount() === 1, 'Only the selected editor group is visible');
@@ -228,8 +340,97 @@ async function smokeTest() {
   assert.deepEqual(await workbench('window.orcalEndMeasurement()'), { heights: [before], showedPanel: false },
     'Warm switches keep editor height steady and the terminal panel closed');
 
+  const lockedFile = vscode.Uri.joinPath(backend.uri, 'open-in-locked-project.txt');
+  await fs.writeFile(lockedFile.fsPath, 'Project Files should target its own group');
+  await select(backendId);
+  await vscode.commands.executeCommand('workbench.action.lockEditorGroup');
+  await click('#projects [data-action="switch"]', front.name);
+  await eventually(async () => await activeProject() === front.name, 'Clicked the other project');
+  await click('#projects [data-action="switch"]', backend.name);
+  await eventually(async () => await activeProject() === backend.name && (await fileNames()).includes('open-in-locked-project.txt'),
+    'Returned to the locked project and its file tree');
+  const hasLockedFile = (tab) => tab.input instanceof vscode.TabInputText && tab.input.uri.toString() === lockedFile.toString();
+  await clickFile('open-in-locked-project.txt');
+  await eventually(() => vscode.window.tabGroups.activeTabGroup.activeTab && hasLockedFile(vscode.window.tabGroups.activeTabGroup.activeTab),
+    'Project Files activated the clicked file');
+  assert.equal(vscode.window.tabGroups.all.find((group) => group.tabs.some(hasLockedFile))?.viewColumn, backendColumn,
+    'Project Files opens into the selected project group even when the group is locked');
+  assert.equal(await visibleGroupCount(), 1, 'Opening a project file does not reveal the other editor groups');
+  await openTerminal(backendId);
+
+  const ordinal = ['First', 'Second', 'Third'][backendColumn - 1];
+  await vscode.commands.executeCommand(`workbench.action.focus${ordinal}EditorGroup`);
+  await eventually(() => vscode.window.tabGroups.activeTabGroup.activeTab?.label === backendTerminal.name,
+    'VS Code focused the backend terminal without using an Orcal command');
+  await eventually(async () => await activeProject() === backend.name && (await fileNames()).includes('backend.txt'),
+    'Native terminal focus synchronizes Orcal Projects and Project Files');
+
+  await vscode.commands.executeCommand('workbench.action.toggleAuxiliaryBar');
+  await eventually(async () => await width('auxiliarybar') === 0, 'Closed Project Files deliberately');
+  const editorWidth = await width('editor');
+  await click('#projects [data-action="switch"]', tools.name);
+  await eventually(async () => await activeProject() === tools.name, 'Project switch while the tree is closed');
+  await assertTabs(toolsTerminal);
+  assert.equal(await toolsTerminal.processId, toolsPid);
+  assert.equal(await width('auxiliarybar'), 0);
+  assert.equal(await width('editor'), editorWidth);
+  await vscode.commands.executeCommand('orcal.showProjectFiles');
+  await eventually(async () => (await fileNames()).includes('tools.txt'), 'Explicitly reopened Project Files on the selected project');
+
+  const action = vscode.commands.executeCommand('orcal.terminalActions', toolsId, toolsTerminal.creationOptions.env.ORCAL_TERMINAL_ID);
+  await quickPickFocus('Rename Terminal');
+  await pressEnter();
+  await pickerText('Rename Terminal');
+  await typeInPicker('Tools build');
+  await pressEnter();
+  await action;
+  await eventually(() => toolsTerminal.name === 'Tools build', 'Renamed the actual terminal tab');
+  assert.equal(await toolsTerminal.processId, toolsPid);
+  if (toolsTerminal.shellIntegration) {
+    const command = process.platform === 'win32' ? 'Start-Sleep -Seconds 2' : 'sleep 2';
+    toolsTerminal.shellIntegration.executeCommand(command);
+    await eventually(() => dom("return view.querySelector('#terminals .session-status.running')?.textContent === 'Running';"),
+      'Shell integration marks the running command');
+    await eventually(() => dom("return !view.querySelector('#terminals .session-status.running');"),
+      'The running badge clears when the command finishes');
+  }
+  await select(frontId);
+  const modifiers = (process.platform === 'darwin' ? 4 : 2) | 1;
+  for (const type of ['keyDown', 'keyUp']) {
+    await debugCommand(main, 'Input.dispatchKeyEvent', { type, modifiers, key: 'j', code: 'KeyJ', windowsVirtualKeyCode: 74 });
+  }
+  await pickerText('Jump to Project or Terminal');
+  await typeInPicker('Tools build');
+  await quickPickFocus('Tools build');
+  await pressEnter();
+  await eventually(async () => await activeProject() === tools.name && vscode.window.activeTerminal === toolsTerminal,
+    'Jump shortcut focused the exact terminal');
+  await vscode.commands.executeCommand('orcal.previousProject');
+  await assertTabs(frontOne, frontTwo, unmanaged);
+  await select(toolsId);
+
+  await click('#projects .project:last-child [data-action="actions"]');
+  await eventually(() => workbench(`document.querySelector('.quick-input-widget .monaco-list-row.focused')?.textContent.includes('Hide from Orcal Projects')`),
+    'Project actions menu offers Hide separately');
+  await pressEnter();
+  await eventually(async () => !(await labels('#projects .name')).includes(tools.name), 'Hide only removes the project row');
+  assert.ok(vscode.workspace.workspaceFolders.some(({ uri }) => uri.toString() === toolsId));
+  assert.equal(await toolsTerminal.processId, toolsPid);
+  await click('#show-hidden');
+  await eventually(() => workbench(`document.querySelector('.quick-input-widget .monaco-list-row.focused')?.textContent.includes(${JSON.stringify(tools.name)})`),
+    'Hidden project is offered for restoration');
+  await pressEnter();
+  await eventually(async () => (await labels('#projects .name')).includes(tools.name), 'Restored the hidden project row');
+  await click('#projects .project:last-child [data-action="actions"]');
+  await chooseQuickPick('Pin Project');
+  await eventually(async () => (await labels('#projects .name'))[0] === tools.name, 'Pinned project moved above unpinned projects');
+  await vscode.commands.executeCommand('orcal.toggleCompactProjects');
+  await eventually(() => dom("return view.body.classList.contains('compact');"), 'Compact list mode is applied');
+  await select(frontId);
+
   const backendFile = vscode.Uri.joinPath(backend.uri, 'backend.txt');
   await vscode.commands.executeCommand('revealInExplorer', backendFile);
+  await eventually(() => explorerShows('backend.txt'), 'The built-in Explorer is still available');
   await vscode.commands.executeCommand('list.select');
   await eventually(() => vscode.window.activeTextEditor?.document.uri.toString() === backendFile.toString() &&
     editorTerminals().includes(backendTerminal.name), 'Native Explorer opens the file in its own project group');
@@ -258,19 +459,61 @@ async function smokeTest() {
   await eventually(() => owned(front).length === 1, 'Closed background terminal was removed');
   await select(frontId);
   await assertTabs(frontOne, unmanaged);
-  await vscode.commands.executeCommand('orcal.removeProject', backendId);
-  assert.equal(vscode.workspace.workspaceFolders.length, 1);
+  let removal = vscode.commands.executeCommand('orcal.removeProject', backendId);
+  await quickPickFocus('Cancel');
+  await pressEnter();
+  await removal;
+  assert.equal(vscode.workspace.workspaceFolders.length, 3);
+  await eventually(() => workbench("!document.querySelector('.quick-input-widget')?.getBoundingClientRect().height"),
+    'The canceled confirmation closed');
+  removal = vscode.commands.executeCommand('orcal.removeProject', backendId);
+  await quickPickFocus('Cancel');
+  await chooseQuickPick('Remove from Workspace');
+  await removal;
+  assert.equal(vscode.workspace.workspaceFolders.length, 2);
   assert.ok(vscode.window.terminals.includes(backendTerminal));
   assert.equal(await fs.readFile(path.join(backend.uri.fsPath, 'backend.txt'), 'utf8'), 'backend');
-  frontOne.dispose();
-  backendTerminal.dispose();
-  unmanaged.dispose();
-  assert.ok(vscode.workspace.updateWorkspaceFolders(1, 0, { uri: backend.uri }));
+  await vscode.commands.executeCommand('orcal.undoRemoveProject');
   await eventually(async () => {
     const contents = await fs.readFile(vscode.workspace.workspaceFile.fsPath, 'utf8');
-    return JSON.parse(contents).folders.length === 2;
-  }, 'Both projects saved in the workspace file');
-  console.log('Orcal smoke test passed: stable group switching, session reuse, native Explorer, and safe removal.');
+    return JSON.parse(contents).folders.length === 3;
+  }, 'Undo restored the project in the workspace file');
+  await select(backendId);
+  await assertTabs(backendTerminal);
+  assert.equal(await backendTerminal.processId, backendPid);
+
+  const nestedRoot = vscode.Uri.joinPath(front.uri, 'tools');
+  await fs.mkdir(nestedRoot.fsPath);
+  await fs.writeFile(path.join(nestedRoot.fsPath, 'nested-only.txt'), 'child workspace');
+  await vscode.commands.executeCommand('orcal.projects.focus');
+  assert.ok(vscode.workspace.updateWorkspaceFolders(3, 0, { uri: nestedRoot, name: tools.name }));
+  await eventually(() => vscode.workspace.workspaceFolders.length === 4, 'Registered a nested project with a duplicate name');
+  const sidebarTarget = await eventually(async () => (await debugTargets()).find(({ url }) =>
+    url.startsWith('vscode-webview:') && url.includes('extensionId=orcal-local.orcal-projects')), 'Restored Orcal sidebar');
+  await eventually(async () => {
+    const result = await debugCommand(sidebarTarget, 'Runtime.evaluate', {
+      expression: `(() => {
+        const view = document.querySelector('#active-frame')?.contentDocument;
+        return [...(view?.querySelectorAll('.project') ?? [])]
+          .filter(row => row.querySelector('.name')?.textContent === ${JSON.stringify(tools.name)})
+          .map(row => row.querySelector('.disambiguation')?.textContent);
+      })()`,
+      returnByValue: true
+    });
+    const paths = result.result.value;
+    return paths?.length === 2 && paths.every(Boolean) && new Set(paths).size === 2;
+  }, 'Compact mode distinguishes duplicate project names');
+  await select(frontId);
+  await eventually(async () => (await fileNames()).includes('src') && !(await fileNames()).includes('tools'),
+    'Project Files stops at separately registered nested folders');
+  await select(nestedRoot.toString());
+  await eventually(async () => (await fileNames()).includes('nested-only.txt'), 'Selecting the nested project shows its own file');
+
+  frontOne.dispose();
+  backendTerminal.dispose();
+  toolsTerminal.dispose();
+  unmanaged.dispose();
+  console.log('Orcal smoke test passed: keyboard navigation, file actions, stable terminal groups, and project management.');
 }
 
 async function run() {

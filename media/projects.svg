@@ -1,4 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#c5c5c5" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-  <rect x="3.25" y="8" width="13.5" height="12.75" rx="1.5"/>
-  <path d="M7.25 8V4.75c0-.83.67-1.5 1.5-1.5h10.5c.83 0 1.5.67 1.5 1.5V14.5c0 .83-.67 1.5-1.5 1.5h-2.5M6.25 12h7.5M6.25 16h4.5"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#c5c5c5" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+  <title>Orcal Projects</title>
+  <path d="M19.5 7.75V7A3.5 3.5 0 0 0 16 3.5H7A3.5 3.5 0 0 0 3.5 7V17A3.5 3.5 0 0 0 7 20.5H16A3.5 3.5 0 0 0 19.5 17V16.25"/>
+  <path d="M8.25 8.75 11.5 12 8.25 15.25M15.5 12H21"/>
 </svg>

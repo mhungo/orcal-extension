@@ -31,7 +31,7 @@ button:focus-visible, input:focus-visible {
 
 .project {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto auto;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 2px;
   margin-bottom: 3px;
@@ -41,7 +41,7 @@ button:focus-visible, input:focus-visible {
 }
 .project:hover { background: var(--vscode-list-hoverBackground); }
 .project.active {
-  border-left-color: var(--vscode-focusBorder);
+  border-left-color: var(--project-color, var(--vscode-focusBorder));
   background: var(--vscode-list-inactiveSelectionBackground);
   color: var(--vscode-list-inactiveSelectionForeground, inherit);
 }
@@ -55,28 +55,32 @@ button:focus-visible, input:focus-visible {
   background: transparent;
   text-align: left;
 }
-.folder {
-  position: relative;
-  width: 14px;
-  height: 10px;
-  border: 1px solid currentColor;
-  border-radius: 2px;
-}
-.folder::before {
-  position: absolute;
-  left: -1px;
-  top: -4px;
-  width: 6px;
-  height: 4px;
-  border: 1px solid currentColor;
-  border-bottom: 0;
-  border-radius: 2px 2px 0 0;
-  content: '';
-}
 .details { min-width: 0; }
+.project-title { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.project-swatch {
+  flex: 0 0 8px;
+  block-size: 8px;
+  border-radius: 50%;
+  background: var(--project-color, var(--vscode-icon-foreground));
+}
+[data-project-color="Sky"] { --project-color: var(--vscode-orcal-projectSky); }
+[data-project-color="Violet"] { --project-color: var(--vscode-orcal-projectViolet); }
+[data-project-color="Mint"] { --project-color: var(--vscode-orcal-projectMint); }
+[data-project-color="Amber"] { --project-color: var(--vscode-orcal-projectAmber); }
+[data-project-color="Rose"] { --project-color: var(--vscode-orcal-projectRose); }
+[data-project-color="Indigo"] { --project-color: var(--vscode-orcal-projectIndigo); }
+[data-project-color="Teal"] { --project-color: var(--vscode-orcal-projectTeal); }
+[data-project-color="Copper"] { --project-color: var(--vscode-orcal-projectCopper); }
+[data-project-color="Lime"] { --project-color: var(--vscode-orcal-projectLime); }
+[data-project-color="Orchid"] { --project-color: var(--vscode-orcal-projectOrchid); }
+[data-project-color="Coral"] { --project-color: var(--vscode-orcal-projectCoral); }
+[data-project-color="Slate"] { --project-color: var(--vscode-orcal-projectSlate); }
+.pin { flex: 0 0 auto; font-size: 0.75em; color: var(--vscode-descriptionForeground); }
 .name, .path { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .name { font-weight: 600; }
 .path { margin-top: 2px; color: var(--vscode-descriptionForeground); font-size: 0.85em; }
+.compact .select { padding-block: 4px; }
+.compact .path:not(.disambiguation) { display: none; }
 
 .icon {
   display: grid;
@@ -92,9 +96,17 @@ button:focus-visible, input:focus-visible {
 .icon:hover { background: var(--vscode-toolbar-hoverBackground); }
 .terminal { font: 600 13px var(--vscode-editor-font-family, monospace); }
 .terminal.open { color: var(--vscode-terminal-ansiGreen, var(--vscode-foreground)); }
-.remove { font-size: 17px; }
-.remove:not(:focus-visible) { visibility: hidden; }
-.project:hover .remove, .project:focus-within .remove { visibility: visible; }
+.more { font-size: 17px; }
+#show-hidden {
+  min-height: 25px;
+  margin-top: 4px;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--vscode-textLink-foreground);
+}
+#show-hidden:hover { background: var(--vscode-list-hoverBackground); }
 
 #empty, #no-results { color: var(--vscode-descriptionForeground); padding: 0 4px; }
 #empty p { line-height: 1.45; }
@@ -113,7 +125,14 @@ button:focus-visible, input:focus-visible {
   padding-top: 3px;
 }
 .section-header { display: flex; align-items: center; justify-content: space-between; padding: 0 3px 0 5px; }
-.section-header h2 { margin: 0; font-size: 0.93em; font-weight: 600; }
+.section-header h2 { margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.93em; font-weight: 600; }
+.section-header h2::before {
+  display: inline-block;
+  margin-inline-end: 5px;
+  color: var(--project-color, var(--vscode-icon-foreground));
+  content: '●';
+}
+.section-header .icon { flex-shrink: 0; }
 .section-header .icon { font-size: 15px; }
 .section-status { margin: 2px 0 7px; padding-left: 5px; color: var(--vscode-descriptionForeground); }
 #terminals { list-style: none; margin: 0; padding: 0; }
@@ -133,4 +152,23 @@ button:focus-visible, input:focus-visible {
 .item:hover { background: var(--vscode-list-hoverBackground); }
 .item[aria-current='true'] { background: var(--vscode-list-inactiveSelectionBackground); }
 .item-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.terminal-item .terminal { flex: 0 0 14px; text-align: center; color: var(--vscode-icon-foreground, inherit); }
+.session { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+.session-status { flex: none; margin-inline-start: auto; font-size: 0.8em; color: var(--vscode-descriptionForeground); }
+.session-status.running { color: var(--vscode-terminal-ansiGreen); }
+.terminal-item .terminal {
+  flex: 0 0 23px;
+  min-height: 19px;
+  line-height: 19px;
+  text-align: center;
+  border-radius: 4px;
+  color: var(--vscode-icon-foreground, inherit);
+}
+.terminal-item .terminal[data-color] { background: color-mix(in srgb, currentColor 16%, transparent); }
+.terminal-item .terminal[data-color="terminal.ansiCyan"] { color: var(--vscode-terminal-ansiCyan); }
+.terminal-item .terminal[data-color="terminal.ansiMagenta"] { color: var(--vscode-terminal-ansiMagenta); }
+.terminal-item .terminal[data-color="terminal.ansiGreen"] { color: var(--vscode-terminal-ansiGreen); }
+.terminal-item .terminal[data-color="terminal.ansiYellow"] { color: var(--vscode-terminal-ansiYellow); }
+.terminal-item .terminal[data-color="terminal.ansiBlue"] { color: var(--vscode-terminal-ansiBlue); }
+.terminal-item .terminal[data-color="terminal.ansiRed"] { color: var(--vscode-terminal-ansiRed); }
+.terminal-item .terminal[data-color="terminal.ansiWhite"] { color: var(--vscode-terminal-ansiWhite); }
+.terminal-item .terminal[data-color="terminal.ansiBlack"] { color: var(--vscode-terminal-ansiBlack); }

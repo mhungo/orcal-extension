@@ -5,6 +5,7 @@ import * as vscode from 'vscode';
 const projectTag = 'ORCAL_PROJECT_ID';
 const sessionTag = 'ORCAL_TERMINAL_ID';
 const stateKey = 'orcal.terminalSessions';
+const tabColors = ['Cyan', 'Magenta', 'Green', 'Yellow', 'Blue', 'Red'].map((color) => `terminal.ansi${color}`);
 
 export const projectKey = (id: string) => createHash('sha256').update(id).digest('hex');
 
@@ -12,6 +13,8 @@ interface TerminalRecord {
   id: string;
   project: string;
   name: string;
+  color?: string;
+  originalName?: string;
   pid?: number;
 }
 
@@ -20,23 +23,87 @@ interface LiveTerminal {
   terminal: vscode.Terminal;
 }
 
+interface TerminalSession {
+  id: string;
+  name: string;
+  color?: string;
+  active: boolean;
+  status: 'open' | 'running' | 'unavailable';
+}
+
 export class ProjectTerminals {
   private records: TerminalRecord[];
   private readonly recent = new Map<string, string>();
   private readonly recovered = new WeakMap<vscode.Terminal, { record: TerminalRecord; restoreName: boolean }>();
+  private readonly running = new WeakMap<vscode.Terminal, Set<vscode.TerminalShellExecution>>();
 
   constructor(private readonly state: vscode.Memento) {
     this.records = state.get<TerminalRecord[]>(stateKey, []);
   }
 
-  list(projectId: string) {
+  list(projectId: string): TerminalSession[] {
     const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
     const activeLabel = tab?.input instanceof vscode.TabInputTerminal ? tab.label : undefined;
-    return this.forProject(projectId).map(({ record, terminal }) => ({
+    const live = this.forProject(projectId).map(({ record, terminal }) => ({
       id: record.id,
       name: terminal.name || record.name,
-      active: vscode.window.activeTerminal === terminal && activeLabel === terminal.name
+      color: record.color,
+      active: vscode.window.activeTerminal === terminal && activeLabel === terminal.name,
+      status: this.running.get(terminal)?.size ? 'running' as const : 'open' as const
     }));
+    const found = new Set(live.map(({ id }) => id));
+    const key = projectKey(projectId);
+    return [...live, ...this.records.filter(({ id, project }) => project === key && !found.has(id))
+      .map(({ id, name, color }) => ({ id, name, color, active: false, status: 'unavailable' as const }))];
+  }
+
+  commandStarted({ terminal, execution }: vscode.TerminalShellExecutionStartEvent): void {
+    const running = this.running.get(terminal) ?? new Set();
+    running.add(execution);
+    this.running.set(terminal, running);
+  }
+
+  commandEnded({ terminal, execution }: vscode.TerminalShellExecutionEndEvent): void {
+    this.running.get(terminal)?.delete(execution);
+  }
+
+  async rename(projectId: string, sessionId: string, name: string): Promise<void> {
+    const session = this.forProject(projectId).find(({ record }) => record.id === sessionId);
+    if (!session) throw new Error('The terminal has closed or could not be restored.');
+    const { record, terminal } = session;
+    if (terminal.name === name) return;
+    if (vscode.window.terminals.some((other) => other !== terminal && other.name === name) ||
+      this.records.some((other) => other.id !== record.id && (other.name === name || other.originalName === name))) {
+      throw new Error('Another terminal already uses that name.');
+    }
+    if (!this.focus(projectId, sessionId) || !await this.waitFor(terminal, () => vscode.window.activeTerminal === terminal, 'focus the terminal')) return;
+    await vscode.commands.executeCommand('workbench.action.terminal.renameWithArg', { name });
+    if (await this.waitFor(terminal, () => terminal.name === name, 'rename the terminal', true)) {
+      const updated = { ...record, name, originalName: record.originalName ?? record.name };
+      const recovered = this.recovered.get(terminal);
+      if (recovered) recovered.record = updated;
+      await this.saveRecords([updated]);
+    }
+  }
+
+  async changeColor(projectId: string, sessionId: string): Promise<void> {
+    const session = this.forProject(projectId).find(({ record }) => record.id === sessionId);
+    if (!session) return;
+    const { record, terminal } = session;
+    if (!await this.waitFor(terminal, () => vscode.window.activeTerminal === terminal, 'focus the terminal')) return;
+    const color = await vscode.commands.executeCommand<string | undefined>('workbench.action.terminal.changeColor');
+    if (!color) return;
+    const updated = { ...record, color };
+    const recovered = this.recovered.get(terminal);
+    if (recovered) recovered.record = updated;
+    await this.saveRecords([updated]);
+  }
+
+  async forgetUnavailable(projectId: string, sessionId: string): Promise<void> {
+    if (this.forProject(projectId).some(({ record }) => record.id === sessionId)) return;
+    const key = projectKey(projectId);
+    this.records = this.records.filter(({ project, id }) => project !== key || id !== sessionId);
+    await this.state.update(stateKey, this.records);
   }
 
   async track(terminal: vscode.Terminal): Promise<boolean> {
@@ -48,11 +115,13 @@ export class ProjectTerminals {
     if (!vscode.window.terminals.includes(terminal)) {
       return false;
     }
-    const record = existing ?? (pid ? this.records.find((entry) => entry.pid === pid) : undefined);
-    if (!record) {
+    const pidMatches = pid ? this.records.filter((entry) => entry.pid === pid) : [];
+    const found = this.identify(terminal) ?? existing ?? (pidMatches.length === 1 ? pidMatches[0] : undefined);
+    if (!found) {
       return false;
     }
-    if (!existing) {
+    const record = { ...found, color: found.color ?? this.nextColor(found.project) };
+    if (!existing || this.records.some((entry) => entry.id === record.id && entry.originalName && entry.name !== terminal.name)) {
       // Reloaded ptys can have their template title in place of the original name.
       this.recovered.set(terminal, { record, restoreName: true });
     }
@@ -79,11 +148,15 @@ export class ProjectTerminals {
   }
 
   tabProjects(): (tab: vscode.Tab) => string | undefined {
-    const sessions = new Map(this.live().map((session) => [session.terminal.name, session]));
+    const terminals = new Map<string, vscode.Terminal | undefined>();
+    for (const terminal of vscode.window.terminals) {
+      terminals.set(terminal.name, terminals.has(terminal.name) ? undefined : terminal);
+    }
     return (tab) => {
       if (!(tab.input instanceof vscode.TabInputTerminal)) return;
-      const session = sessions.get(tab.label);
-      if (session && !this.isStandalone(session, tab.group)) return session.record.project;
+      const terminal = terminals.get(tab.label);
+      const record = terminal && this.identify(terminal);
+      if (terminal && record && !this.isStandalone({ terminal, record }, tab.group)) return record.project;
     };
   }
 
@@ -98,6 +171,7 @@ export class ProjectTerminals {
     try {
       for (const { record, terminal } of sessions) {
         if (!isCurrent()) break;
+        if (!this.hasUniqueTitle(terminal)) continue;
         const recovered = this.recovered.get(terminal);
         if (recovered?.restoreName && terminal.name !== record.name) {
           usedPanel ||= !this.editorGroup(terminal);
@@ -145,8 +219,11 @@ export class ProjectTerminals {
       void vscode.window.showWarningMessage('Trust this workspace before opening a project terminal.');
       return;
     }
-    if (!options.create && (this.focus(folder.uri.toString(), options.sessionId) || options.sessionId)) {
-      return;
+    if (!options.create) {
+      if (this.focus(folder.uri.toString(), options.sessionId)) return;
+      const matching = this.forProject(folder.uri.toString()).some(({ record }) => !options.sessionId || record.id === options.sessionId);
+      if (matching) throw new Error('The terminal has a duplicate title. Rename one of the matching tabs in VS Code first.');
+      if (options.sessionId) throw new Error('This terminal is no longer available. Use New Terminal to start another shell.');
     }
 
     const stat = await vscode.workspace.fs.stat(folder.uri);
@@ -161,12 +238,14 @@ export class ProjectTerminals {
     while (usedNames.has(`${prefix} ${number}`)) {
       number++;
     }
-    const record = { id: randomUUID(), project, name: `${prefix} ${number}` };
+    const color = this.nextColor(project);
+    const record = { id: randomUUID(), project, name: `${prefix} ${number}`, color };
     await this.saveRecords([record]);
     const terminal = vscode.window.createTerminal({
       name: record.name,
       cwd: folder.uri,
       env: { [projectTag]: project, [sessionTag]: record.id },
+      color: new vscode.ThemeColor(color),
       location: { viewColumn: vscode.window.tabGroups.activeTabGroup.viewColumn }
     });
     this.rememberFocus(terminal);
@@ -185,7 +264,7 @@ export class ProjectTerminals {
     const session = sessionId
       ? sessions.find(({ record }) => record.id === sessionId)
       : activeSession ?? sessions.find(({ record }) => record.id === preferred) ?? sessions.at(-1);
-    if (!session) {
+    if (!session || !this.hasUniqueTitle(session.terminal)) {
       return false;
     }
     this.rememberFocus(session.terminal);
@@ -282,6 +361,25 @@ export class ProjectTerminals {
     ));
   }
 
+  private hasUniqueTitle(terminal: vscode.Terminal): boolean {
+    return !vscode.window.terminals.some((other) => other !== terminal && other.name === terminal.name);
+  }
+
+  private nextColor(project: string): string {
+    const usage = new Map(tabColors.map((color) => [color, { project: 0, workspace: 0 }]));
+    for (const { color, project: owner } of this.records) {
+      const count = color && usage.get(color);
+      if (!count) continue;
+      count.workspace++;
+      if (owner === project) count.project++;
+    }
+    return tabColors.reduce((least, candidate) => {
+      const first = usage.get(least)!;
+      const next = usage.get(candidate)!;
+      return next.project < first.project || (next.project === first.project && next.workspace < first.workspace) ? candidate : least;
+    });
+  }
+
   private forProject(projectId: string): LiveTerminal[] {
     const project = projectKey(projectId);
     return this.live().filter(({ record }) => record.project === project);
@@ -303,16 +401,18 @@ export class ProjectTerminals {
     const env = 'env' in options ? options.env : undefined;
     const project = env?.[projectTag];
     if (project) {
+      const id = env?.[sessionTag] ?? `legacy:${project}`;
+      const saved = this.records.find((record) => record.id === id && record.project === project);
+      if (saved) return saved;
       return {
-        id: env?.[sessionTag] ?? `legacy:${project}`,
+        id,
         project,
         name: options.name || terminal.name
       };
     }
-    // VS Code may restore the shell and its title without exposing its original env.
-    const name = options.name || terminal.name;
-    const matches = this.records.filter((record) => record.name === name);
-    return matches.length === 1 ? matches[0] : undefined;
+    // A title can also belong to an unrelated terminal. track() may recover
+    // an untagged terminal via its saved process ID, but never by title alone.
+    return undefined;
   }
 
   private async saveRecords(records: TerminalRecord[]): Promise<void> {
@@ -320,7 +420,8 @@ export class ProjectTerminals {
     let changed = false;
     for (const record of records) {
       const previous = known.get(record.id);
-      if (!previous || (record.pid && record.pid !== previous.pid)) {
+      if (!previous || (record.pid && record.pid !== previous.pid) || previous.name !== record.name ||
+        previous.originalName !== record.originalName || previous.color !== record.color) {
         known.set(record.id, { ...previous, ...record });
         changed = true;
       }

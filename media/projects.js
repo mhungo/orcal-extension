@@ -6,6 +6,8 @@ const noResults = document.getElementById('no-results');
 const detail = document.getElementById('project-detail');
 const terminals = document.getElementById('terminals');
 const noTerminals = document.getElementById('no-terminals');
+const showHidden = document.getElementById('show-hidden');
+const hiddenActive = document.getElementById('hidden-active');
 let state = { projects: [], active: undefined, sessions: [] };
 let receivedState = false;
 
@@ -14,7 +16,23 @@ search.addEventListener('input', () => {
   vscode.setState({ query: search.value });
   renderProjects();
 });
+search.addEventListener('keydown', (event) => {
+  if (event.key === 'ArrowDown' && list.firstElementChild) {
+    event.preventDefault();
+    list.firstElementChild.querySelector('.select').focus();
+  }
+});
+list.addEventListener('keydown', (event) => {
+  const buttons = [...list.querySelectorAll('.select')];
+  const index = buttons.indexOf(event.target);
+  if (index < 0) return;
+  const next = { ArrowUp: index - 1, ArrowDown: index + 1, Home: 0, End: buttons.length - 1 }[event.key];
+  if (next === undefined) return;
+  event.preventDefault();
+  (buttons[next] ?? (next < 0 ? search : buttons.at(-1)))?.focus();
+});
 document.getElementById('add').addEventListener('click', () => vscode.postMessage({ type: 'add' }));
+showHidden.addEventListener('click', () => vscode.postMessage({ type: 'showHidden' }));
 document.getElementById('new-terminal').addEventListener('click', () => {
   if (state.active) vscode.postMessage({ type: 'newTerminal', id: state.active });
 });
@@ -22,9 +40,11 @@ document.getElementById('new-terminal').addEventListener('click', () => {
 window.addEventListener('message', ({ data }) => {
   if (data?.type === 'state') {
     const switched = state.active !== data.active;
-    const projectsChanged = !receivedState || JSON.stringify(state.projects) !== JSON.stringify(data.projects);
+    const projectsChanged = !receivedState || state.hiddenCount !== data.hiddenCount ||
+      JSON.stringify(state.projects) !== JSON.stringify(data.projects);
     const terminalsChanged = switched || JSON.stringify(state.sessions) !== JSON.stringify(data.sessions);
     state = data;
+    document.body.classList.toggle('compact', state.compact);
     receivedState = true;
     if (projectsChanged) {
       renderProjects();
@@ -33,6 +53,12 @@ window.addEventListener('message', ({ data }) => {
     }
     if (terminalsChanged) renderTerminals();
     detail.hidden = !state.active;
+    detail.dataset.projectColor = state.activeColor ?? '';
+    document.getElementById('terminals-heading').textContent = state.activeName ? `Terminals · ${state.activeName}` : 'Terminals';
+    showHidden.hidden = !state.hiddenCount;
+    showHidden.textContent = state.hiddenCount ? `Show hidden projects (${state.hiddenCount})` : 'Show hidden projects';
+    hiddenActive.hidden = !state.hiddenActive;
+    hiddenActive.textContent = state.hiddenActive ? `${state.hiddenActive} is hidden from the list.` : '';
   }
 });
 vscode.postMessage({ type: 'ready' });
@@ -44,29 +70,37 @@ function renderProjects() {
   );
   replaceContent(list, visible.map(renderProject));
   search.hidden = state.projects.length === 0;
-  empty.hidden = !search.hidden;
+  empty.hidden = !search.hidden || !!state.hiddenCount;
   noResults.hidden = search.hidden || visible.length > 0;
 }
 
 function renderProject(project) {
   const row = element('li', 'project');
   row.dataset.projectId = project.id;
-  const reveal = action('icon reveal', `Reveal ${project.name} in Explorer`, { type: 'reveal', id: project.id });
-  const folder = element('span', 'folder');
-  folder.setAttribute('aria-hidden', 'true');
-  reveal.append(folder);
-
-  const select = action('select', `Switch to ${project.name}`, { type: 'switch', id: project.id });
+  row.dataset.projectColor = project.color;
+  const description = project.disambiguation ? `, ${project.disambiguation}` : '';
+  const select = action('select', `Switch to ${project.name}${description}${project.pinned ? ', pinned' : ''}`, { type: 'switch', id: project.id });
   select.title = project.path;
   const details = element('span', 'details');
-  details.append(element('span', 'name', project.name), element('span', 'path', project.path));
+  const title = element('span', 'project-title');
+  const swatch = element('span', 'project-swatch');
+  swatch.setAttribute('aria-hidden', 'true');
+  title.append(swatch);
+  if (project.pinned) {
+    const pin = element('span', 'pin', '★');
+    pin.setAttribute('aria-hidden', 'true');
+    title.append(pin);
+  }
+  title.append(element('span', 'name', project.name));
+  details.append(title, element('span', project.disambiguation ? 'path disambiguation' : 'path', project.disambiguation ?? project.path));
   select.append(details);
 
-  const terminalLabel = project.hasTerminal ? 'Focus terminal tab' : 'Open terminal tab';
-  const terminal = action('icon terminal', `${terminalLabel} for ${project.name}`, { type: 'terminal', id: project.id }, '›_');
-  terminal.classList.toggle('open', project.hasTerminal);
-  const remove = action('icon remove', `Remove ${project.name} from workspace`, { type: 'remove', id: project.id }, '×');
-  row.append(select, reveal, terminal, remove);
+  const terminalLabel = project.sessionCount ? `Focus terminal for ${project.name} (${project.sessionCount} open)` : `Open terminal for ${project.name}`;
+  const terminal = action('icon terminal', terminalLabel, { type: 'terminal', id: project.id }, '›_');
+  terminal.classList.toggle('open', project.sessionCount > 0);
+  const more = action('icon more', `Actions for ${project.name}`, { type: 'actions', id: project.id }, '…');
+  more.setAttribute('aria-haspopup', 'dialog');
+  row.append(select, terminal, more);
   markSelected(row);
   return row;
 }
@@ -81,15 +115,28 @@ function markSelected(row) {
 
 function renderTerminals() {
   replaceContent(terminals, state.sessions.map((session) => {
-    const row = document.createElement('li');
-    const button = action('item terminal-item', `Focus ${session.name}`, {
-      type: 'terminal', id: state.active, sessionId: session.id
+    const row = element('li', 'session');
+    const unavailable = session.status === 'unavailable';
+    const label = unavailable ? `Options for unavailable terminal ${session.name}` : `Focus ${session.name}`;
+    const button = action('item terminal-item', label, {
+      type: unavailable ? 'terminalActions' : 'terminal', id: state.active, sessionId: session.id
     });
     const icon = element('span', 'terminal', '›_');
+    if (session.color) icon.dataset.color = session.color;
     icon.setAttribute('aria-hidden', 'true');
     button.append(icon, element('span', 'item-name', session.name));
+    if (session.status !== 'open') {
+      button.append(element('span', `session-status ${session.status}`, unavailable ? 'Unavailable' : 'Running'));
+    }
     if (session.active) button.setAttribute('aria-current', 'true');
     row.append(button);
+    if (!unavailable) {
+      const more = action('icon more', `Actions for terminal ${session.name}`, {
+        type: 'terminalActions', id: state.active, sessionId: session.id
+      }, '…');
+      more.setAttribute('aria-haspopup', 'dialog');
+      row.append(more);
+    }
     return row;
   }));
   noTerminals.hidden = state.sessions.length > 0;

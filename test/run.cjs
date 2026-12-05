@@ -6,7 +6,7 @@ const { runTests } = require('@vscode/test-electron');
 async function main() {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'orcal-vscode-')));
   const userData = path.join(root, 'user-data');
-  const folders = ['front end', 'dịch vụ'];
+  const folders = ['front end', 'dịch vụ', 'tools'];
   const workspace = path.join(root, 'Orcal.code-workspace');
   fs.mkdirSync(path.join(userData, 'User'), { recursive: true });
   fs.writeFileSync(path.join(userData, 'User', 'settings.json'), JSON.stringify({
@@ -21,6 +21,7 @@ async function main() {
   fs.mkdirSync(path.join(root, folders[0], 'src'));
   fs.writeFileSync(path.join(root, folders[0], 'src', 'frontend.txt'), 'frontend');
   fs.writeFileSync(path.join(root, folders[1], 'backend.txt'), 'backend');
+  fs.writeFileSync(path.join(root, folders[2], 'tools.txt'), 'tools');
   fs.writeFileSync(workspace, JSON.stringify({ folders: folders.map((folder) => ({ path: folder })) }));
 
   const macExecutable = '/Applications/Visual Studio Code.app/Contents/MacOS/Code';

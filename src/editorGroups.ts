@@ -19,6 +19,45 @@ export class ProjectEditorGroups {
     if (!group.isActive) await this.run(this.focusCommands(group));
   }
 
+  async orderTerminalTabs(): Promise<void> {
+    const group = vscode.window.tabGroups.activeTabGroup;
+    const active = group.activeTab;
+    if (!active || group.tabs.length < 2) return;
+
+    const projectForTab = this.tabProjects();
+    const isTerminal = (tab: vscode.Tab) => !tab.isPinned && !!projectForTab(tab);
+    const tabs = [...group.tabs];
+    const pinned = tabs.filter((tab) => tab.isPinned).length;
+    const terminals = tabs.filter(isTerminal);
+    if (!terminals.length || terminals.every((tab, index) => tabs[pinned + index] === tab)) return;
+
+    const openAt = (index: number) => ({ command: 'workbench.action.openEditorAtIndex', args: [index] });
+    const moveTo = (index: number) => ({ command: 'moveActiveEditor', args: { to: 'position', by: 'tab', value: index + 1 } });
+    const ordered = [...tabs.slice(0, pinned), ...terminals, ...tabs.slice(pinned).filter((tab) => !isTerminal(tab))];
+    const otherTabs = tabs.filter((tab) => tab !== active);
+    if (ordered.filter((tab) => tab !== active).every((tab, index) => tab === otherTabs[index])) {
+      // A new file or terminal is usually the only tab out of place.
+      await this.run([moveTo(ordered.indexOf(active))]);
+      return;
+    }
+
+    const commands = [];
+    let selected = active;
+    for (const [index, tab] of terminals.entries()) {
+      const from = tabs.indexOf(tab);
+      const to = pinned + index;
+      if (from === to) continue;
+      if (tab !== selected) commands.push(openAt(from));
+      commands.push(moveTo(to));
+      tabs.splice(from, 1);
+      tabs.splice(to, 0, tab);
+      selected = tab;
+    }
+    if (selected !== active) commands.push(openAt(ordered.indexOf(active)));
+    // Batch the repair of older layouts and return to the original active tab.
+    await this.run(commands);
+  }
+
   async show(projectId: string, openedFile?: vscode.TextEditor) {
     const key = projectKey(projectId);
     const { all, activeTabGroup: source } = vscode.window.tabGroups;
