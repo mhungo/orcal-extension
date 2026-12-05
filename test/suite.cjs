@@ -3,6 +3,8 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const vscode = require('vscode');
+const { name, publisher } = require('../package.json');
+const extensionId = `${publisher}.${name}`;
 
 async function eventually(check, message) {
   for (let attempt = 0; attempt < 100; attempt++) {
@@ -72,10 +74,10 @@ async function smokeTest() {
     creationOptions.env?.ORCAL_PROJECT_ID && creationOptions.cwd?.toString() === folder.uri.toString()
   );
 
-  await vscode.extensions.getExtension('orcal-local.orcal-projects').activate();
+  await vscode.extensions.getExtension(extensionId).activate();
   await vscode.commands.executeCommand('orcal.projects.focus');
   const sidebar = await eventually(async () => (await debugTargets()).find(({ url }) =>
-    url.startsWith('vscode-webview:') && url.includes('extensionId=orcal-local.orcal-projects')), 'Sidebar webview opened');
+    url.startsWith('vscode-webview:') && url.includes(`extensionId=${extensionId}`)), 'Sidebar webview opened');
   const main = (await debugTargets()).find(({ type, url }) => type === 'page' && url.endsWith('/workbench.html'));
   const workbench = async (expression) => (await debugCommand(main, 'Runtime.evaluate', { expression, returnByValue: true })).result.value;
   const explorerShows = (name) => workbench(`Array.from(document.querySelectorAll('.explorer-folders-view .monaco-list-row')).some((row) => row.textContent.includes(${JSON.stringify(name)}))`);
@@ -489,7 +491,7 @@ async function smokeTest() {
   assert.ok(vscode.workspace.updateWorkspaceFolders(3, 0, { uri: nestedRoot, name: tools.name }));
   await eventually(() => vscode.workspace.workspaceFolders.length === 4, 'Registered a nested project with a duplicate name');
   const sidebarTarget = await eventually(async () => (await debugTargets()).find(({ url }) =>
-    url.startsWith('vscode-webview:') && url.includes('extensionId=orcal-local.orcal-projects')), 'Restored Orcal sidebar');
+    url.startsWith('vscode-webview:') && url.includes(`extensionId=${extensionId}`)), 'Restored Orcal sidebar');
   await eventually(async () => {
     const result = await debugCommand(sidebarTarget, 'Runtime.evaluate', {
       expression: `(() => {
