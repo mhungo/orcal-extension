@@ -7,7 +7,7 @@ import { ProjectFiles, type FileEntry } from './projectFiles';
 import { chooseDestination } from './navigation';
 
 interface ProjectSelection {
-  terminal?: { create?: boolean; sessionId?: string };
+  terminal?: { create?: boolean; sessionId?: string; reopen?: boolean };
   request?: number;
   preserveFocus?: boolean;
 }
@@ -26,21 +26,30 @@ export function activate(context: vscode.ExtensionContext): void {
   let switchRequest = 0;
   let syncQueued = false;
   let textFocusChangedDuringLayout = false;
+  let orderChangedDuringLayout = false;
   let orderTimer: ReturnType<typeof setTimeout> | undefined;
+  let activeStatus: string | undefined;
+  let observedGroup: vscode.TabGroup | undefined;
+  let observedTab: vscode.Tab | undefined;
+  let observedOrder: { tab: vscode.Tab; pinned: boolean }[] = [];
 
   const refreshViews = () => {
     const active = projects.find(projects.activeId);
     files.setProject(active);
-    if (active) {
+    view.refresh();
+    const color = active && projectColorToken(projects.color(active.uri.toString()));
+    const status = active && JSON.stringify([active.uri.toString(), active.name, color]);
+    if (activeStatus === status) return;
+    activeStatus = status;
+    if (active && color) {
       projectStatus.text = `$(circle-filled) ${active.name.replaceAll('$(', '$\\(')}`;
-      projectStatus.color = new vscode.ThemeColor(projectColorToken(projects.color(active.uri.toString())));
+      projectStatus.color = new vscode.ThemeColor(color);
       projectStatus.tooltip = active.uri.fsPath;
       projectStatus.accessibilityInformation = { label: `Orcal project ${active.name}. Switch project` };
       projectStatus.show();
     } else {
       projectStatus.hide();
     }
-    view.refresh();
   };
 
   const run = async (operation: () => Promise<unknown>) => {
@@ -61,7 +70,8 @@ export function activate(context: vscode.ExtensionContext): void {
         await operation();
       } finally {
         changingLayout = false;
-        if (arrangeTabs) scheduleTabOrdering();
+        if (arrangeTabs || orderChangedDuringLayout) scheduleTabOrdering();
+        orderChangedDuringLayout = false;
         if (textFocusChangedDuringLayout) {
           textFocusChangedDuringLayout = false;
           syncFocusedProject();
@@ -87,10 +97,10 @@ export function activate(context: vscode.ExtensionContext): void {
     return layout(async () => {
       if (request !== switchRequest || projects.activeId !== id ||
         vscode.workspace.getWorkspaceFolder(uri)?.uri.toString() !== id) return;
-      const { column } = await groups.show(id);
-      if (request !== switchRequest) return;
+      const { group } = await groups.show(id);
+      if (request !== switchRequest || !vscode.window.tabGroups.all.includes(group)) return;
       // An explicit column targets this group even when VS Code has locked it.
-      await vscode.commands.executeCommand('vscode.open', uri, { viewColumn: column, preview });
+      await vscode.commands.executeCommand('vscode.open', uri, { viewColumn: group.viewColumn, preview });
     });
   };
 
@@ -100,24 +110,26 @@ export function activate(context: vscode.ExtensionContext): void {
       return;
     }
     const isCurrent = () => request === undefined || request === switchRequest;
-    const group = await groups.show(id);
+    const { group, changed } = await groups.show(id);
     if (!isCurrent()) return;
     const active = vscode.window.tabGroups.activeTabGroup.activeTab;
     await projects.setActive(id);
     refreshViews();
-    const [, column] = await Promise.all([
+    await Promise.all([
       request === undefined && !terminal ? undefined : files.introduce(),
-      terminals.restoreProject(id, group.column, (source) => groups.focus(source), isCurrent)
+      terminals.restoreProject(id, group, (source) => groups.focus(source), isCurrent)
     ]);
     if (!isCurrent()) {
       return;
     }
-    if (vscode.window.tabGroups.activeTabGroup.viewColumn !== column) await groups.show(id);
     if (terminal) {
-      await terminals.open(folder, terminal);
-    } else if (!active || (!group.changed && active.input instanceof vscode.TabInputText &&
-      vscode.workspace.getWorkspaceFolder(active.input.uri)?.uri.toString() !== id)) {
-      await projects.revealLastFile(id, preserveFocus);
+      await terminals.open(folder, group, terminal);
+    } else {
+      if (!group.isActive) await groups.show(id);
+      if (!active || (!changed && active.input instanceof vscode.TabInputText &&
+        vscode.workspace.getWorkspaceFolder(active.input.uri)?.uri.toString() !== id)) {
+        await projects.revealLastFile(id, preserveFocus);
+      }
     }
   };
 
@@ -125,14 +137,7 @@ export function activate(context: vscode.ExtensionContext): void {
     command: string,
     prompt: string,
     action: (folder: vscode.WorkspaceFolder, sessionId?: string) => Promise<void>
-  ) => vscode.commands.registerCommand(command, (id?: string, sessionId?: string, useActiveProject?: boolean) => run(async () => {
-    if (useActiveProject === true && command === 'orcal.newTerminal') {
-      await layout(async () => {
-        const folder = projects.find(projects.activeId);
-        if (folder) await action(folder);
-      });
-      return;
-    }
+  ) => vscode.commands.registerCommand(command, (id?: string, sessionId?: string) => run(async () => {
     const folder = typeof id === 'string' ? projects.find(id) : await projects.pick(prompt);
     if (folder) {
       await layout(() => action(folder, typeof sessionId === 'string' ? sessionId : undefined));
@@ -159,15 +164,34 @@ export function activate(context: vscode.ExtensionContext): void {
       if (!folder || editor !== vscode.window.activeTextEditor || request !== switchRequest) return;
       const id = folder.uri.toString();
       if (id === projects.activeId) return;
-      const group = await groups.show(id, editor);
+      const { group } = await groups.show(id, editor);
+      scheduleTabOrdering();
       if (request !== switchRequest) return;
       await projects.setActive(id);
-      const column = await terminals.restoreProject(id, group.column, (source) => groups.focus(source), () => request === switchRequest);
+      await terminals.restoreProject(id, group, (source) => groups.focus(source), () => request === switchRequest);
       const active = vscode.window.tabGroups.activeTabGroup.activeTab;
-      if (request === switchRequest && active?.input instanceof vscode.TabInputTerminal) {
-        await vscode.window.showTextDocument(editor.document, { viewColumn: column, preview: false });
+      if (request === switchRequest && vscode.window.tabGroups.all.includes(group) && active?.input instanceof vscode.TabInputTerminal) {
+        await vscode.window.showTextDocument(editor.document, { viewColumn: group.viewColumn, preview: false });
       }
-    });
+    }, false);
+  };
+
+  const observeTabs = () => {
+    const group = vscode.window.tabGroups.activeTabGroup;
+    const active = group.activeTab;
+    const focusChanged = group !== observedGroup || active !== observedTab;
+    const tabs = group.tabs;
+    const orderChanged = group !== observedGroup || tabs.length !== observedOrder.length ||
+      tabs.some((tab, index) => tab !== observedOrder[index].tab || tab.isPinned !== observedOrder[index].pinned);
+    observedGroup = group;
+    observedTab = active;
+    if (orderChanged) observedOrder = tabs.map((tab) => ({ tab, pinned: tab.isPinned }));
+    if (changingLayout) {
+      orderChangedDuringLayout ||= orderChanged;
+      return;
+    }
+    if (focusChanged) syncFocusedProject();
+    if (orderChanged) scheduleTabOrdering();
   };
 
   const removeProject = async (folder: vscode.WorkspaceFolder) => {
@@ -206,14 +230,14 @@ export function activate(context: vscode.ExtensionContext): void {
     const folder = projects.find(id);
     if (!session || !folder) return;
     const options = session.status === 'unavailable' ? [
-      { label: 'Start New Terminal', action: 'new' },
+      { label: 'Reopen Terminal', action: 'reopen' },
       { label: 'Forget Unavailable Session', action: 'forget' }
     ] : [
       { label: 'Rename Terminal…', action: 'rename' },
       { label: 'Change Terminal Color…', action: 'color' }
     ];
     const choice = await vscode.window.showQuickPick(options, { title: session.name });
-    if (choice?.action === 'new') await layout(() => select(folder, { terminal: { create: true } }));
+    if (choice?.action === 'reopen') await layout(() => select(folder, { terminal: { sessionId, reopen: true } }));
     if (choice?.action === 'forget') await layout(() => terminals.forgetUnavailable(id, sessionId));
     if (choice?.action === 'color') {
       await layout(async () => {
@@ -331,30 +355,44 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('orcal.undoRemoveProject', (id?: string) => layout(async () => {
       if (!await projects.restoreRemoved(id)) void vscode.window.showInformationMessage('There is no project removal to undo.');
     })),
-    vscode.workspace.onDidChangeWorkspaceFolders(() => void run(() => projects.assignColors())),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => void run(async () => {
+      await projects.assignColors();
+      files.refresh();
+    })),
     vscode.window.onDidOpenTerminal((terminal) => void run(() => terminals.track(terminal))),
     vscode.window.onDidCloseTerminal((terminal) => void run(() => terminals.forget(terminal))),
+    vscode.window.onDidChangeTerminalShellIntegration(({ terminal }) => {
+      if (terminal === vscode.window.activeTerminal) void layout(() => terminals.refreshTitle(terminal), false);
+    }),
     vscode.window.onDidStartTerminalShellExecution((event) => {
-      terminals.commandStarted(event);
-      view.refresh();
+      if (terminals.commandStarted(event, projects.activeId)) view.refresh();
     }),
     vscode.window.onDidEndTerminalShellExecution((event) => {
-      terminals.commandEnded(event);
-      view.refresh();
+      if (terminals.commandEnded(event, projects.activeId)) view.refresh();
     }),
     vscode.window.onDidChangeActiveTerminal((terminal) => {
       if (!changingLayout) {
         terminals.rememberFocus(terminal);
         syncFocusedProject();
+        if (terminal) void layout(() => terminals.refreshTitle(terminal), false);
       }
     }),
     vscode.window.onDidChangeActiveTextEditor(() => {
       if (changingLayout) textFocusChangedDuringLayout = true;
       else syncFocusedProject();
     }),
-    vscode.window.tabGroups.onDidChangeTabGroups(syncFocusedProject),
-    vscode.window.tabGroups.onDidChangeTabs(syncFocusedProject)
+    vscode.window.tabGroups.onDidChangeTabGroups(observeTabs),
+    vscode.window.tabGroups.onDidChangeTabs(({ opened, closed, changed }) => {
+      if ([...opened, ...closed, ...changed].some((tab) => tab.group.isActive)) observeTabs();
+      if (changed.some(({ input }) => input instanceof vscode.TabInputTerminal)) view.refresh();
+    })
   );
+
+  if (vscode.workspace.workspaceFile?.scheme === 'file') {
+    void run(async () => {
+      await vscode.commands.executeCommand('orcal.projects.focus', { preserveFocus: true });
+    });
+  }
 
   void layout(async () => {
     await projects.assignColors();
@@ -363,6 +401,10 @@ export function activate(context: vscode.ExtensionContext): void {
       await projects.setActive(folder.uri.toString());
     }
     await Promise.all(vscode.window.terminals.map((terminal) => terminals.track(terminal)));
+    const originalGroup = vscode.window.tabGroups.activeTabGroup;
+    if (await terminals.refreshRestoredTitles((group) => groups.focus(group))) {
+      await groups.finishTerminalRestore(originalGroup);
+    }
     const selected = projects.find(projects.activeId);
     if (selected && terminals.list(selected.uri.toString()).some((session) => session.status !== 'unavailable')) {
       await select(selected);

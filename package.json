@@ -2,13 +2,14 @@
   "name": "orcal-projects",
   "displayName": "Orcal Projects",
   "description": "Switch between local VS Code projects, their files, and native terminal tabs.",
-  "version": "0.8.1",
+  "version": "0.8.4",
   "publisher": "mhungo",
   "engines": { "vscode": "^1.106.0" },
   "categories": ["Other"],
   "main": "./out/extension.js",
   "icon": "media/orcal-icon.png",
   "extensionKind": ["ui"],
+  "activationEvents": ["onStartupFinished"],
   "capabilities": {
     "virtualWorkspaces": false,
     "untrustedWorkspaces": {
@@ -17,6 +18,9 @@
     }
   },
   "contributes": {
+    "configurationDefaults": {
+      "terminal.integrated.persistentSessionReviveProcess": "onExitAndWindowClose"
+    },
     "colors": [
       { "id": "orcal.projectSky", "description": "Orcal project accent: Sky", "defaults": { "light": "#006f9c", "dark": "#60c1f4", "highContrast": "#82d4ff", "highContrastLight": "#005577" } },
       { "id": "orcal.projectViolet", "description": "Orcal project accent: Violet", "defaults": { "light": "#7141a8", "dark": "#c0a0fa", "highContrast": "#dfcdff", "highContrastLight": "#5b278e" } },

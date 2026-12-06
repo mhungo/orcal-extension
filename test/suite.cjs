@@ -185,6 +185,11 @@ async function smokeTest() {
   await eventually(async () => (await fileNames()).includes('added.txt'), 'Project Files refreshes when a file is created');
   await fs.unlink(justAdded);
   await eventually(async () => !(await fileNames()).includes('added.txt'), 'Project Files refreshes when a file is deleted');
+  const addedInBranch = path.join(front.uri.fsPath, 'src', 'added-in-branch.txt');
+  await fs.writeFile(addedInBranch, 'created inside an expanded folder');
+  await eventually(async () => (await fileNames()).includes('added-in-branch.txt'), 'Project Files refreshes an expanded folder');
+  await fs.unlink(addedInBranch);
+  await eventually(async () => !(await fileNames()).includes('added-in-branch.txt'), 'Project Files removes a deleted file from that folder');
 
   const create = vscode.commands.executeCommand('orcal.newProjectFile');
   await pickerText('New File');
@@ -358,6 +363,15 @@ async function smokeTest() {
   assert.equal(vscode.window.tabGroups.all.find((group) => group.tabs.some(hasLockedFile))?.viewColumn, backendColumn,
     'Project Files opens into the selected project group even when the group is locked');
   assert.equal(await visibleGroupCount(), 1, 'Opening a project file does not reveal the other editor groups');
+  const beforeNewTerminal = [...vscode.window.tabGroups.all];
+  await click('#new-terminal');
+  const anotherTerminal = await eventually(() => owned(backend).find((terminal) => terminal !== backendTerminal),
+    'The sidebar adds another terminal to the locked project');
+  await assertTabs(backendTerminal, anotherTerminal);
+  assert.deepEqual(vscode.window.tabGroups.all, beforeNewTerminal, 'A new terminal tab adds no editor group');
+  assert.equal(await visibleGroupCount(), 1, 'A new terminal tab keeps the editor group maximized');
+  anotherTerminal.dispose();
+  await assertTabs(backendTerminal);
   await openTerminal(backendId);
 
   const ordinal = ['First', 'Second', 'Third'][backendColumn - 1];
@@ -376,8 +390,12 @@ async function smokeTest() {
   assert.equal(await toolsTerminal.processId, toolsPid);
   assert.equal(await width('auxiliarybar'), 0);
   assert.equal(await width('editor'), editorWidth);
+  await fs.writeFile(path.join(tools.uri.fsPath, 'added-while-hidden.txt'), 'created while Project Files was hidden');
   await vscode.commands.executeCommand('orcal.showProjectFiles');
-  await eventually(async () => (await fileNames()).includes('tools.txt'), 'Explicitly reopened Project Files on the selected project');
+  await eventually(async () => {
+    const names = await fileNames();
+    return names.includes('tools.txt') && names.includes('added-while-hidden.txt');
+  }, 'Reopening Project Files reads changes made while it was hidden');
 
   const action = vscode.commands.executeCommand('orcal.terminalActions', toolsId, toolsTerminal.creationOptions.env.ORCAL_TERMINAL_ID);
   await quickPickFocus('Rename Terminal');

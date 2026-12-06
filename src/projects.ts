@@ -118,8 +118,8 @@ export class Projects {
     });
   }
 
-  disambiguation(folder: vscode.WorkspaceFolder): string | undefined {
-    const namesakes = this.visibleFolders.filter((other) => other.name.toLowerCase() === folder.name.toLowerCase() &&
+  disambiguation(folder: vscode.WorkspaceFolder, visibleFolders: readonly vscode.WorkspaceFolder[]): string | undefined {
+    const namesakes = visibleFolders.filter((other) => other.name.toLowerCase() === folder.name.toLowerCase() &&
       other.uri.toString() !== folder.uri.toString());
     if (!namesakes.length) return;
     const parts = folder.uri.fsPath.split(sep);

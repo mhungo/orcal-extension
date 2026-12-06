@@ -1,11 +1,12 @@
 import { randomBytes } from 'node:crypto';
 import * as vscode from 'vscode';
 import type { Projects } from './projects';
-import type { ProjectTerminals } from './terminals';
+import { ProjectTerminals, projectKey } from './terminals';
 
 export class ProjectsView implements vscode.WebviewViewProvider {
   private view?: vscode.WebviewView;
   private lastSnapshot?: string;
+  private refreshTimer?: ReturnType<typeof setTimeout>;
 
   constructor(
     private readonly extensionUri: vscode.Uri,
@@ -49,7 +50,7 @@ export class ProjectsView implements vscode.WebviewViewProvider {
             }
             break;
           case 'newTerminal':
-            void vscode.commands.executeCommand('orcal.newTerminal', undefined, undefined, true);
+            void vscode.commands.executeCommand('orcal.newTerminal', message.id);
             break;
           case 'actions':
             void vscode.commands.executeCommand('orcal.projectActions', message.id);
@@ -57,10 +58,14 @@ export class ProjectsView implements vscode.WebviewViewProvider {
         }
       }
     });
+    const visibility = view.onDidChangeVisibility(() => this.refresh());
     view.onDidDispose(() => {
       messages.dispose();
+      visibility.dispose();
       if (this.view === view) {
         this.view = undefined;
+        clearTimeout(this.refreshTimer);
+        this.refreshTimer = undefined;
       }
     });
 
@@ -102,20 +107,27 @@ export class ProjectsView implements vscode.WebviewViewProvider {
   }
 
   refresh(): void {
-    if (!this.view) {
-      return;
-    }
+    if (!this.view?.visible || this.refreshTimer) return;
+    this.refreshTimer = setTimeout(() => {
+      this.refreshTimer = undefined;
+      this.publishSnapshot();
+    }, 16);
+  }
+
+  private publishSnapshot(): void {
+    if (!this.view?.visible) return;
     const active = this.projects.activeId;
-    const projects = this.projects.visibleFolders.map((folder) => {
+    const { counts, sessions } = this.terminals.snapshot(active);
+    const visibleFolders = this.projects.visibleFolders;
+    const projects = visibleFolders.map((folder) => {
       const { name, uri } = folder;
       const id = uri.toString();
       return {
-        id, name, path: uri.fsPath, disambiguation: this.projects.disambiguation(folder), color: this.projects.color(id),
+        id, name, path: uri.fsPath, disambiguation: this.projects.disambiguation(folder, visibleFolders), color: this.projects.color(id),
         pinned: this.projects.isPinned(id),
-        sessionCount: this.terminals.list(id).filter(({ status }) => status !== 'unavailable').length
+        sessionCount: counts.get(projectKey(id)) ?? 0
       };
     });
-    const sessions = active ? this.terminals.list(active) : [];
     const hidden = this.projects.hiddenFolders;
     const hiddenActive = hidden.find(({ uri }) => uri.toString() === active)?.name;
     const state = {

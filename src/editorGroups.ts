@@ -19,14 +19,26 @@ export class ProjectEditorGroups {
     if (!group.isActive) await this.run(this.focusCommands(group));
   }
 
+  async finishTerminalRestore(group: vscode.TabGroup): Promise<void> {
+    const other = vscode.window.tabGroups.all.find((candidate) => candidate !== group);
+    if (!other || !vscode.window.tabGroups.all.includes(group)) return;
+    // Focusing a different group leaves VS Code's maximized mode. Switch
+    // back and maximize in the same workbench command.
+    await this.run([
+      ...(group.isActive ? this.focusCommands(other) : []),
+      ...this.focusCommands(group),
+      maximize
+    ]);
+  }
+
   async orderTerminalTabs(): Promise<void> {
     const group = vscode.window.tabGroups.activeTabGroup;
     const active = group.activeTab;
-    if (!active || group.tabs.length < 2) return;
+    const tabs = [...group.tabs];
+    if (!active || tabs.length < 2 || !tabs.some((tab) => !tab.isPinned && tab.input instanceof vscode.TabInputTerminal)) return;
 
     const projectForTab = this.tabProjects();
     const isTerminal = (tab: vscode.Tab) => !tab.isPinned && !!projectForTab(tab);
-    const tabs = [...group.tabs];
     const pinned = tabs.filter((tab) => tab.isPinned).length;
     const terminals = tabs.filter(isTerminal);
     if (!terminals.length || terminals.every((tab, index) => tabs[pinned + index] === tab)) return;
@@ -63,7 +75,13 @@ export class ProjectEditorGroups {
     const { all, activeTabGroup: source } = vscode.window.tabGroups;
     const groups = [...all].sort((a, b) => a.viewColumn - b.viewColumn);
     const terminalProject = this.tabProjects();
-    const terminalGroups = groups.map((group) => group.tabs.map(terminalProject).find(Boolean));
+    const terminalGroups = groups.map((group) => {
+      for (const tab of group.tabs) {
+        const owner = terminalProject(tab);
+        if (owner) return owner;
+      }
+      return undefined;
+    });
     const owners = new Map(groups.map((group, index) => [group, terminalGroups[index] ?? this.fileOwner(group)]));
     const hinted = groups.find((group) => group.viewColumn === this.columns.get(key));
     const target = groups.find((_, index) => terminalGroups[index] === key)
@@ -94,12 +112,13 @@ export class ProjectEditorGroups {
       await this.run([...this.focusCommands(target), maximize]);
     }
 
-    const column = target?.viewColumn ?? vscode.window.tabGroups.activeTabGroup.viewColumn;
+    const group = target ?? vscode.window.tabGroups.activeTabGroup;
+    const column = group.viewColumn;
     for (const [id, previousColumn] of this.columns) {
       if (id !== key && previousColumn === column) this.columns.delete(id);
     }
     this.columns.set(key, column);
-    return { column, changed: target !== source };
+    return { group, changed: target !== source };
   }
 
   private fileOwner(group: vscode.TabGroup): string | undefined {

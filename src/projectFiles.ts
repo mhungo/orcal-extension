@@ -9,6 +9,10 @@ export interface FileEntry {
 }
 
 type Exclude = boolean | { when: string };
+interface FileRules {
+  include: Minimatch[];
+  exclude: Array<{ pattern: Minimatch; enabled: Exclude }>;
+}
 const viewId = 'orcal.projectFiles';
 const introducedKey = 'orcal.projectFilesIntroduced';
 const byName = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
@@ -26,22 +30,32 @@ function entryId(root: vscode.Uri, uri: vscode.Uri): string {
 }
 
 export class ProjectFiles implements vscode.TreeDataProvider<FileEntry>, vscode.Disposable {
-  private readonly changed = new vscode.EventEmitter<void>();
+  private readonly changed = new vscode.EventEmitter<FileEntry[] | undefined>();
   readonly onDidChangeTreeData = this.changed.event;
   private readonly expanded = new Set<string>();
   private readonly tree = vscode.window.createTreeView(viewId, { treeDataProvider: this, showCollapseAll: true });
   private readonly listeners = [
     this.tree.onDidChangeVisibility(({ visible }) => {
-      if (visible) void this.markIntroduced();
+      this.syncWatcher();
+      if (!visible) return;
+      void this.markIntroduced();
+      this.refresh();
     }),
     this.tree.onDidExpandElement(({ element }) => this.expanded.add(entryId(element.root, element.uri))),
     this.tree.onDidCollapseElement(({ element }) => this.expanded.delete(entryId(element.root, element.uri))),
     vscode.workspace.onDidChangeConfiguration((event) => {
-      if (event.affectsConfiguration('files.exclude', this.project?.uri)) this.refresh();
+      if (!event.affectsConfiguration('files.exclude', this.project?.uri)) return;
+      this.rules = undefined;
+      this.refresh();
     })
   ];
   private project?: vscode.WorkspaceFolder;
+  private rules?: FileRules;
   private watcher?: vscode.FileSystemWatcher;
+  private readonly directories = new Map<string, FileEntry>();
+  private readonly dirtyDirectories = new Set<string>();
+  private rootDirty = false;
+  private revision = 0;
   private pendingRefresh?: ReturnType<typeof setTimeout>;
 
   constructor(
@@ -52,8 +66,9 @@ export class ProjectFiles implements vscode.TreeDataProvider<FileEntry>, vscode.
   setProject(project: vscode.WorkspaceFolder | undefined): void {
     if (this.project?.uri.toString() === project?.uri.toString() && this.project?.name === project?.name) return;
     this.project = project;
+    this.rules = undefined;
     this.tree.description = project?.name;
-    this.watchProject();
+    this.syncWatcher();
     this.refresh();
   }
 
@@ -71,9 +86,11 @@ export class ProjectFiles implements vscode.TreeDataProvider<FileEntry>, vscode.
   }
 
   refresh(): void {
-    clearTimeout(this.pendingRefresh);
+    this.clearPendingRefresh();
+    this.revision++;
+    this.directories.clear();
     this.tree.message = this.project ? undefined : 'Select a project in Orcal Projects.';
-    this.changed.fire();
+    if (this.tree.visible) this.changed.fire(undefined);
   }
 
   getTreeItem(entry: FileEntry): vscode.TreeItem {
@@ -102,14 +119,16 @@ export class ProjectFiles implements vscode.TreeDataProvider<FileEntry>, vscode.
     const project = this.project;
     if (!project || (parent && parent.root.toString() !== project.uri.toString())) return [];
     const directory = parent?.uri ?? project.uri;
+    const revision = this.revision;
+    if (parent) this.directories.set(directory.path, parent);
     let children: [string, vscode.FileType][];
     try {
       children = await vscode.workspace.fs.readDirectory(directory);
     } catch {
-      if (this.project === project && !parent) this.tree.message = `Unable to open ${project.name}.`;
+      if (revision === this.revision && !parent) this.tree.message = `Unable to open ${project.name}.`;
       return [];
     }
-    if (this.project !== project) return [];
+    if (revision !== this.revision) return [];
     const visible = this.visibleEntries(project.uri, directory, children);
     if (!parent) this.tree.message = visible.length ? undefined : 'No visible files in this project.';
     return visible.sort((a, b) => Number(b.directory) - Number(a.directory) || byName.compare(a.uri.path, b.uri.path));
@@ -256,7 +275,7 @@ export class ProjectFiles implements vscode.TreeDataProvider<FileEntry>, vscode.
   }
 
   dispose(): void {
-    clearTimeout(this.pendingRefresh);
+    this.clearPendingRefresh();
     this.watcher?.dispose();
     for (const listener of this.listeners) listener.dispose();
     this.tree.dispose();
@@ -303,32 +322,66 @@ export class ProjectFiles implements vscode.TreeDataProvider<FileEntry>, vscode.
     });
   }
 
-  private watchProject(): void {
-    this.watcher?.dispose();
-    this.watcher = undefined;
-    const project = this.project;
-    if (!project) return;
-    this.watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(project, '**/*'), false, true, false);
-    const update = (uri: vscode.Uri) => {
-      if (this.project !== project) return;
-      const parent = uri.with({ path: posix.dirname(uri.path) });
-      if (parent.toString() === project.uri.toString() || this.expanded.has(entryId(project.uri, parent))) {
-        clearTimeout(this.pendingRefresh);
-        this.pendingRefresh = setTimeout(() => this.refresh(), 80);
-      }
-    };
-    this.watcher.onDidCreate(update);
-    this.watcher.onDidDelete(update);
+  private syncWatcher(): void {
+    if (!this.tree.visible || !this.project) {
+      this.watcher?.dispose();
+      this.watcher = undefined;
+      this.clearPendingRefresh();
+      return;
+    }
+    if (this.watcher) return;
+    // A string glob subscribes to VS Code's existing workspace watcher.
+    this.watcher = vscode.workspace.createFileSystemWatcher('**/*', false, true, false);
+    this.watcher.onDidCreate((uri) => this.queueDirectoryRefresh(uri));
+    this.watcher.onDidDelete((uri) => {
+      this.directories.delete(uri.path);
+      this.queueDirectoryRefresh(uri);
+    });
   }
 
-  private visibleEntries(root: vscode.Uri, directory: vscode.Uri, children: [string, vscode.FileType][]): FileEntry[] {
+  private queueDirectoryRefresh(uri: vscode.Uri): void {
+    const root = this.project?.uri;
+    if (!root || root.scheme !== uri.scheme || root.authority !== uri.authority) return;
+    const parent = posix.dirname(uri.path);
+    if (parent === root.path) this.rootDirty = true;
+    else if (this.directories.has(parent)) this.dirtyDirectories.add(parent);
+    else return;
+    if (this.pendingRefresh) return;
+    this.pendingRefresh = setTimeout(() => {
+      if (this.rootDirty) {
+        this.refresh();
+        return;
+      }
+      const entries = [...this.dirtyDirectories].flatMap((path) => {
+        const entry = this.directories.get(path);
+        return entry ? [entry] : [];
+      });
+      this.clearPendingRefresh();
+      if (entries.length) this.changed.fire(entries);
+    }, 100);
+  }
+
+  private clearPendingRefresh(): void {
+    clearTimeout(this.pendingRefresh);
+    this.pendingRefresh = undefined;
+    this.dirtyDirectories.clear();
+    this.rootDirty = false;
+  }
+
+  private readRules(root: vscode.Uri): FileRules {
     const options = { dot: true, nocase: process.platform !== 'linux', nonegate: true, nocomment: true };
     const configuration = vscode.workspace.getConfiguration('files', root);
     const rules = Object.entries(configuration.get<Record<string, Exclude>>('exclude', {})).filter(([, enabled]) => enabled);
-    const include = rules.filter(([pattern]) => pattern.startsWith('!')).map(([pattern]) => new Minimatch(pattern.slice(1), options));
-    const exclude = rules.filter(([pattern]) => !pattern.startsWith('!'))
-      .map(([pattern, enabled]) => ({ pattern: new Minimatch(pattern, options), enabled }));
-    const names = new Set(children.map(([name]) => name));
+    return {
+      include: rules.filter(([pattern]) => pattern.startsWith('!')).map(([pattern]) => new Minimatch(pattern.slice(1), options)),
+      exclude: rules.filter(([pattern]) => !pattern.startsWith('!'))
+        .map(([pattern, enabled]) => ({ pattern: new Minimatch(pattern, options), enabled }))
+    };
+  }
+
+  private visibleEntries(root: vscode.Uri, directory: vscode.Uri, children: [string, vscode.FileType][]): FileEntry[] {
+    const { include, exclude } = this.rules ??= this.readRules(root);
+    const names = exclude.some(({ enabled }) => typeof enabled === 'object') ? new Set(children.map(([name]) => name)) : undefined;
     const relativeDirectory = posix.relative(root.path, directory.path);
     const insideIncludedDirectory = include.some((pattern) => {
       let path = relativeDirectory;
@@ -346,7 +399,7 @@ export class ProjectFiles implements vscode.TreeDataProvider<FileEntry>, vscode.
       const path = posix.relative(root.path, uri.path);
       const hidden = exclude.some(({ pattern, enabled }) => (pattern.match(path) || pattern.match(uri.path)) &&
         (enabled === true || (typeof enabled === 'object' && typeof enabled.when === 'string' &&
-          names.has(enabled.when.replace('$(basename)', posix.parse(name).name)))));
+          names?.has(enabled.when.replace('$(basename)', posix.parse(name).name)))));
       if (hidden && !insideIncludedDirectory && !include.some((pattern) => pattern.match(path, isDirectory))) return [];
       return [{ root, uri, directory: isDirectory }];
     });
