@@ -2,7 +2,7 @@
   "name": "orcal-projects",
   "displayName": "Orcal Projects",
   "description": "Switch between local VS Code projects, their files, and native terminal tabs.",
-  "version": "0.8.4",
+  "version": "0.8.5",
   "publisher": "mhungo",
   "engines": { "vscode": "^1.106.0" },
   "categories": ["Other"],

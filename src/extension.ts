@@ -112,7 +112,6 @@ export function activate(context: vscode.ExtensionContext): void {
     const isCurrent = () => request === undefined || request === switchRequest;
     const { group, changed } = await groups.show(id);
     if (!isCurrent()) return;
-    const active = vscode.window.tabGroups.activeTabGroup.activeTab;
     await projects.setActive(id);
     refreshViews();
     await Promise.all([
@@ -125,10 +124,11 @@ export function activate(context: vscode.ExtensionContext): void {
     if (terminal) {
       await terminals.open(folder, group, terminal);
     } else {
-      if (!group.isActive) await groups.show(id);
-      if (!active || (!changed && active.input instanceof vscode.TabInputText &&
-        vscode.workspace.getWorkspaceFolder(active.input.uri)?.uri.toString() !== id)) {
-        await projects.revealLastFile(id, preserveFocus);
+      const destination = group.isActive ? group : (await groups.show(id)).group;
+      const input = destination.activeTab?.input;
+      if (isCurrent() && !changed && input instanceof vscode.TabInputText &&
+        vscode.workspace.getWorkspaceFolder(input.uri)?.uri.toString() !== id) {
+        await projects.revealLastOpenFile(id, destination, preserveFocus);
       }
     }
   };

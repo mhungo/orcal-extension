@@ -218,10 +218,11 @@ async function smokeTest() {
     row.closest('.monaco-list-row').getAttribute('aria-selected') === 'true');`), 'Reveal selects the active file in Project Files');
 
   await vscode.window.showTextDocument(vscode.workspace.workspaceFile, { preview: false });
-  const beforeRestore = await eventually(projectPaneTop, 'Orcal Projects is visible before restoring a file');
+  const beforeRestore = await eventually(projectPaneTop, 'Orcal Projects is visible before selecting an open file');
   await click('#projects [data-action="switch"]', front.name);
-  await eventually(() => vscode.window.activeTextEditor?.document.uri.toString() === nested.toString(), 'Switching restores the last file');
-  assert.ok(Math.abs(await projectPaneTop() - beforeRestore) <= 1, 'Restoring a file preserves the project selector position');
+  await eventually(() => vscode.window.activeTextEditor?.document.uri.toString() === nested.toString(),
+    'Selecting a project returns to its still-open file');
+  assert.ok(Math.abs(await projectPaneTop() - beforeRestore) <= 1, 'Selecting an open file preserves the project selector position');
 
   await click('#new-terminal');
   await eventually(() => owned(front).length === 1, 'First frontend terminal opened');
@@ -526,8 +527,20 @@ async function smokeTest() {
   await select(frontId);
   await eventually(async () => (await fileNames()).includes('src') && !(await fileNames()).includes('tools'),
     'Project Files stops at separately registered nested folders');
-  await select(nestedRoot.toString());
+  const nestedId = nestedRoot.toString();
+  await select(nestedId);
   await eventually(async () => (await fileNames()).includes('nested-only.txt'), 'Selecting the nested project shows its own file');
+  await clickFile('nested-only.txt');
+  await eventually(() => vscode.window.activeTextEditor?.document.uri.toString() ===
+    vscode.Uri.joinPath(nestedRoot, 'nested-only.txt').toString(), 'Opened a file in the nested project');
+  await select(nestedId);
+  assert.ok(await vscode.window.tabGroups.close(vscode.window.tabGroups.activeTabGroup.tabs));
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await select(backendId);
+    await assertTabs(backendTerminal);
+    await select(nestedId);
+    assert.equal(vscode.window.tabGroups.activeTabGroup.tabs.length, 0, 'A project stays empty after all its tabs are closed');
+  }
 
   frontOne.dispose();
   backendTerminal.dispose();

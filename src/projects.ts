@@ -254,26 +254,16 @@ export class Projects {
     return folder;
   }
 
-  async revealLastFile(id: string, preserveFocus = false): Promise<boolean> {
+  async revealLastOpenFile(id: string, group: vscode.TabGroup, preserveFocus = false): Promise<void> {
     const last = this.state.get<string>(fileKey(id));
-    if (!last) {
-      return false;
-    }
-    const uri = vscode.Uri.parse(last);
-    if (vscode.workspace.getWorkspaceFolder(uri)?.uri.toString() !== id) {
-      return false;
-    }
-    // A file renamed or removed outside VS Code should not block a switch.
-    const document = await vscode.workspace.openTextDocument(uri).then((doc) => doc, () => undefined);
-    if (!document) {
-      return false;
-    }
-    await vscode.window.showTextDocument(document, {
-      viewColumn: vscode.window.tabGroups.activeTabGroup.viewColumn,
+    const tab = last && group.tabs.find(({ input }) => input instanceof vscode.TabInputText && input.uri.toString() === last);
+    if (!tab || !(tab.input instanceof vscode.TabInputText) || !group.isActive ||
+      vscode.workspace.getWorkspaceFolder(tab.input.uri)?.uri.toString() !== id) return;
+    await vscode.commands.executeCommand('vscode.open', tab.input.uri, {
+      viewColumn: group.viewColumn,
       preserveFocus,
-      preview: false
+      preview: tab.isPreview
     });
-    return true;
   }
 
   async revealInExplorer(folder: vscode.WorkspaceFolder): Promise<void> {
