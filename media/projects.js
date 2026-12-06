@@ -32,6 +32,8 @@ list.addEventListener('keydown', (event) => {
   (buttons[next] ?? (next < 0 ? search : buttons.at(-1)))?.focus();
 });
 document.getElementById('add').addEventListener('click', () => vscode.postMessage({ type: 'add' }));
+document.getElementById('scan').addEventListener('click', () => vscode.postMessage({ type: 'scan' }));
+document.getElementById('open-workspace').addEventListener('click', () => vscode.postMessage({ type: 'openWorkspace' }));
 showHidden.addEventListener('click', () => vscode.postMessage({ type: 'showHidden' }));
 document.getElementById('new-terminal').addEventListener('click', () => {
   if (state.active) vscode.postMessage({ type: 'newTerminal', id: state.active });
@@ -65,8 +67,10 @@ vscode.postMessage({ type: 'ready' });
 
 function renderProjects() {
   const query = search.value.trim().toLocaleLowerCase();
-  const visible = state.projects.filter(({ name, path }) =>
-    name.toLocaleLowerCase().includes(query) || path.toLocaleLowerCase().includes(query)
+  const visible = state.projects.filter(({ name, path, branch }) =>
+    name.toLocaleLowerCase().includes(query) ||
+    path.toLocaleLowerCase().includes(query) ||
+    (branch ?? '').toLocaleLowerCase().includes(query)
   );
   replaceContent(list, visible.map(renderProject));
   search.hidden = state.projects.length === 0;
@@ -79,8 +83,9 @@ function renderProject(project) {
   row.dataset.projectId = project.id;
   row.dataset.projectColor = project.color;
   const description = project.disambiguation ? `, ${project.disambiguation}` : '';
-  const select = action('select', `Switch to ${project.name}${description}${project.pinned ? ', pinned' : ''}`, { type: 'switch', id: project.id });
-  select.title = project.path;
+  const branchNote = project.branch ? `, branch ${project.branch}` : '';
+  const select = action('select', `Switch to ${project.name}${description}${branchNote}${project.pinned ? ', pinned' : ''}`, { type: 'switch', id: project.id });
+  select.title = project.branch ? `${project.path}\nBranch: ${project.branch}` : project.path;
   const details = element('span', 'details');
   const title = element('span', 'project-title');
   const swatch = element('span', 'project-swatch');
@@ -92,7 +97,13 @@ function renderProject(project) {
     title.append(pin);
   }
   title.append(element('span', 'name', project.name));
-  details.append(title, element('span', project.disambiguation ? 'path disambiguation' : 'path', project.disambiguation ?? project.path));
+  details.append(title);
+  if (project.branch) {
+    const branch = element('span', 'branch');
+    branch.append(branchIcon(), element('span', 'branch-name', project.branch));
+    details.append(branch);
+  }
+  details.append(element('span', project.disambiguation ? 'path disambiguation' : 'path', project.disambiguation ?? project.path));
   select.append(details);
 
   const terminalLabel = project.sessionCount ? `Focus terminal for ${project.name} (${project.sessionCount} open)` : `Open terminal for ${project.name}`;
@@ -160,6 +171,18 @@ function replaceContent(container, children) {
   if (previous) {
     [...container.querySelectorAll('[data-focus]')].find((item) => item.dataset.focus === previous)?.focus({ preventScroll: true });
   }
+}
+
+function branchIcon() {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('fill', 'currentColor');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', 'M9.5 3.25a2.25 2.25 0 1 1 3 2.122V6A2.5 2.5 0 0 1 10 8.5H6a1 1 0 0 0-1 1v1.128a2.251 2.251 0 1 1-1.5 0V5.372a2.25 2.25 0 1 1 1.5 0v1.836A2.493 2.493 0 0 1 6 7h4a1 1 0 0 0 1-1v-.628A2.25 2.25 0 0 1 9.5 3.25Zm-6 0a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0Zm8.25-.75a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5ZM4.25 12a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Z');
+  svg.append(path);
+  return svg;
 }
 
 function element(tag, className, text) {

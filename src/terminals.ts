@@ -245,7 +245,8 @@ export class ProjectTerminals {
     projectId: string,
     destination: vscode.TabGroup,
     focusGroup: (group: vscode.TabGroup) => Promise<void>,
-    isCurrent = () => true
+    isCurrent = () => true,
+    moveToGroup?: (destination: vscode.TabGroup) => Promise<void>
   ): Promise<void> {
     const sessions = this.forProject(projectId);
     let usedPanel = false;
@@ -278,7 +279,7 @@ export class ProjectTerminals {
             await this.moveLegacyWindow(terminal, destination);
           } else {
             await focusGroup(source);
-            await this.moveEditorTerminal(terminal, destination);
+            await this.moveEditorTerminal(terminal, destination, moveToGroup);
           }
         }
       }
@@ -428,19 +429,27 @@ export class ProjectTerminals {
     }
   }
 
-  private async moveEditorTerminal(terminal: vscode.Terminal, destination: vscode.TabGroup): Promise<void> {
+  private async moveEditorTerminal(
+    terminal: vscode.Terminal,
+    destination: vscode.TabGroup,
+    moveToGroup?: (destination: vscode.TabGroup) => Promise<void>
+  ): Promise<void> {
     terminal.show(true);
     if (await this.waitFor(terminal, () => {
       const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
       return tab?.input instanceof vscode.TabInputTerminal && tab.label === terminal.name &&
         vscode.window.activeTerminal === terminal;
     }, 'focus the terminal tab') && !destination.isActive && vscode.window.tabGroups.all.includes(destination)) {
-      await vscode.commands.executeCommand('runCommands', {
-        commands: [
-          { command: 'moveActiveEditor', args: { to: 'position', by: 'group', value: destination.viewColumn } },
-          'workbench.action.toggleMaximizeEditorGroup'
-        ]
-      });
+      if (moveToGroup) {
+        await moveToGroup(destination);
+      } else {
+        await vscode.commands.executeCommand('runCommands', {
+          commands: [
+            { command: 'moveActiveEditor', args: { to: 'position', by: 'group', value: destination.viewColumn } },
+            'workbench.action.toggleMaximizeEditorGroup'
+          ]
+        });
+      }
     }
   }
 

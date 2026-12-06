@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import * as vscode from 'vscode';
 import type { Projects } from './projects';
+import type { ProjectBranches } from './git';
 import { ProjectTerminals, projectKey } from './terminals';
 
 export class ProjectsView implements vscode.WebviewViewProvider {
@@ -11,7 +12,8 @@ export class ProjectsView implements vscode.WebviewViewProvider {
   constructor(
     private readonly extensionUri: vscode.Uri,
     private readonly projects: Projects,
-    private readonly terminals: ProjectTerminals
+    private readonly terminals: ProjectTerminals,
+    private readonly branches: ProjectBranches
   ) {}
 
   resolveWebviewView(view: vscode.WebviewView): void {
@@ -30,6 +32,10 @@ export class ProjectsView implements vscode.WebviewViewProvider {
         this.refresh();
       } else if (message.type === 'add') {
         void vscode.commands.executeCommand('orcal.addProject');
+      } else if (message.type === 'scan') {
+        void vscode.commands.executeCommand('orcal.scanProjects');
+      } else if (message.type === 'openWorkspace') {
+        void vscode.commands.executeCommand('orcal.openWorkspace');
       } else if (message.type === 'showHidden') {
         void vscode.commands.executeCommand('orcal.showHiddenProjects');
       } else if ('id' in message && typeof message.id === 'string') {
@@ -58,7 +64,10 @@ export class ProjectsView implements vscode.WebviewViewProvider {
         }
       }
     });
-    const visibility = view.onDidChangeVisibility(() => this.refresh());
+    const visibility = view.onDidChangeVisibility(() => {
+      if (view.visible) void this.branches.refresh(this.projects.folders);
+      this.refresh();
+    });
     view.onDidDispose(() => {
       messages.dispose();
       visibility.dispose();
@@ -87,7 +96,11 @@ export class ProjectsView implements vscode.WebviewViewProvider {
   <ul id="projects" aria-label="Workspace projects"></ul>
   <section id="empty" hidden>
     <p>Add folders to switch between projects and open their terminals.</p>
-    <button id="add" type="button">Add Project Folders</button>
+    <div class="empty-actions">
+      <button id="add" type="button">Add Project Folders</button>
+      <button id="scan" class="secondary" type="button">Scan Folder for Projects</button>
+      <button id="open-workspace" class="secondary" type="button">Open Workspace File</button>
+    </div>
   </section>
   <p id="no-results" role="status" hidden>No matching projects</p>
   <button id="show-hidden" type="button" hidden>Show hidden projects</button>
@@ -125,6 +138,7 @@ export class ProjectsView implements vscode.WebviewViewProvider {
       return {
         id, name, path: uri.fsPath, disambiguation: this.projects.disambiguation(folder, visibleFolders), color: this.projects.color(id),
         pinned: this.projects.isPinned(id),
+        branch: this.branches.get(id),
         sessionCount: counts.get(projectKey(id)) ?? 0
       };
     });

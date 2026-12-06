@@ -5,6 +5,7 @@ import { ProjectTerminals, projectKey } from './terminals';
 import { ProjectEditorGroups } from './editorGroups';
 import { ProjectFiles, type FileEntry } from './projectFiles';
 import { chooseDestination } from './navigation';
+import { ProjectBranches } from './git';
 
 interface ProjectSelection {
   terminal?: { create?: boolean; sessionId?: string; reopen?: boolean };
@@ -16,7 +17,8 @@ export function activate(context: vscode.ExtensionContext): void {
   const projects = new Projects(context.workspaceState);
   const terminals = new ProjectTerminals(context.workspaceState);
   const groups = new ProjectEditorGroups(() => terminals.tabProjects());
-  const view = new ProjectsView(context.extensionUri, projects, terminals);
+  const branches = new ProjectBranches();
+  const view = new ProjectsView(context.extensionUri, projects, terminals, branches);
   const files = new ProjectFiles(context.workspaceState, (root, uri, preview) => openProjectFile(root, uri, preview));
   const projectStatus = vscode.window.createStatusBarItem('orcal.activeProject', vscode.StatusBarAlignment.Left, 25);
   projectStatus.name = 'Orcal Active Project';
@@ -116,7 +118,7 @@ export function activate(context: vscode.ExtensionContext): void {
     refreshViews();
     await Promise.all([
       request === undefined && !terminal ? undefined : files.introduce(),
-      terminals.restoreProject(id, group, (source) => groups.focus(source), isCurrent)
+      terminals.restoreProject(id, group, (source) => groups.focus(source), isCurrent, (destination) => groups.moveActiveTo(destination))
     ]);
     if (!isCurrent()) {
       return;
@@ -168,7 +170,7 @@ export function activate(context: vscode.ExtensionContext): void {
       scheduleTabOrdering();
       if (request !== switchRequest) return;
       await projects.setActive(id);
-      await terminals.restoreProject(id, group, (source) => groups.focus(source), () => request === switchRequest);
+      await terminals.restoreProject(id, group, (source) => groups.focus(source), () => request === switchRequest, (destination) => groups.moveActiveTo(destination));
       const active = vscode.window.tabGroups.activeTabGroup.activeTab;
       if (request === switchRequest && vscode.window.tabGroups.all.includes(group) && active?.input instanceof vscode.TabInputTerminal) {
         await vscode.window.showTextDocument(editor.document, { viewColumn: group.viewColumn, preview: false });
@@ -262,6 +264,8 @@ export function activate(context: vscode.ExtensionContext): void {
 
   context.subscriptions.push(
     files,
+    branches,
+    branches.onDidChange(() => view.refresh()),
     projectStatus,
     { dispose: () => clearTimeout(orderTimer) },
     vscode.window.registerWebviewViewProvider('orcal.projects', view),
@@ -277,6 +281,10 @@ export function activate(context: vscode.ExtensionContext): void {
     fileCommand('orcal.newProjectFolder', (entry) => files.create(entry, true)),
     fileCommand('orcal.renameProjectFile', async (entry) => { if (entry) await files.rename(entry); }),
     vscode.commands.registerCommand('orcal.addProject', () => run(() => projects.add())),
+    vscode.commands.registerCommand('orcal.scanProjects', (uri?: vscode.Uri | string) =>
+      run(() => projects.scan(typeof uri === 'string' ? vscode.Uri.parse(uri) : uri))),
+    vscode.commands.registerCommand('orcal.openWorkspace', (uri?: vscode.Uri | string) =>
+      run(() => projects.openWorkspace(typeof uri === 'string' ? vscode.Uri.parse(uri) : uri))),
     vscode.commands.registerCommand('orcal.saveWorkspace', () => run(async () => {
       await vscode.commands.executeCommand('workbench.action.saveWorkspaceAs');
     })),
@@ -357,6 +365,7 @@ export function activate(context: vscode.ExtensionContext): void {
     })),
     vscode.workspace.onDidChangeWorkspaceFolders(() => void run(async () => {
       await projects.assignColors();
+      await branches.refresh(projects.folders);
       files.refresh();
     })),
     vscode.window.onDidOpenTerminal((terminal) => void run(() => terminals.track(terminal))),
@@ -396,13 +405,17 @@ export function activate(context: vscode.ExtensionContext): void {
 
   void layout(async () => {
     await projects.assignColors();
+    await branches.refresh(projects.folders);
     const folder = await projects.remember(vscode.window.activeTextEditor);
     if (folder && !context.workspaceState.get('orcal.activeProject')) {
       await projects.setActive(folder.uri.toString());
     }
     await Promise.all(vscode.window.terminals.map((terminal) => terminals.track(terminal)));
     const originalGroup = vscode.window.tabGroups.activeTabGroup;
-    if (await terminals.refreshRestoredTitles((group) => groups.focus(group))) {
+    const refreshed = await terminals.refreshRestoredTitles((group) => groups.focus(group));
+    if (vscode.window.tabGroups.all.length > 1) {
+      await groups.ensureVerticalMaximized(originalGroup);
+    } else if (refreshed) {
       await groups.finishTerminalRestore(originalGroup);
     }
     const selected = projects.find(projects.activeId);

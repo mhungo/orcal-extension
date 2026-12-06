@@ -78,6 +78,17 @@ button:focus-visible, input:focus-visible {
 .pin { flex: 0 0 auto; font-size: 0.75em; color: var(--vscode-descriptionForeground); }
 .name, .path { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .name { font-weight: 600; }
+.branch {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 2px;
+  min-width: 0;
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.85em;
+}
+.branch svg { flex: 0 0 auto; width: 12px; height: 12px; opacity: 0.85; }
+.branch-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .path { margin-top: 2px; color: var(--vscode-descriptionForeground); font-size: 0.85em; }
 .compact .select { padding-block: 4px; }
 .compact .path:not(.disambiguation) { display: none; }
@@ -110,14 +121,25 @@ button:focus-visible, input:focus-visible {
 
 #empty, #no-results { color: var(--vscode-descriptionForeground); padding: 0 4px; }
 #empty p { line-height: 1.45; }
-#add {
+.empty-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+#empty button {
   padding: 5px 10px;
   color: var(--vscode-button-foreground);
   background: var(--vscode-button-background);
   border: 1px solid var(--vscode-button-border, transparent);
   border-radius: 3px;
 }
-#add:hover { background: var(--vscode-button-hoverBackground); }
+#empty button:hover { background: var(--vscode-button-hoverBackground); }
+#empty button.secondary {
+  color: var(--vscode-button-secondaryForeground);
+  background: var(--vscode-button-secondaryBackground);
+}
+#empty button.secondary:hover { background: var(--vscode-button-secondaryHoverBackground); }
 
 #project-detail section {
   border-top: 1px solid var(--vscode-sideBarSectionHeader-border, var(--vscode-widget-border, transparent));

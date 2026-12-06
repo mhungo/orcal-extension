@@ -542,6 +542,84 @@ async function smokeTest() {
     assert.equal(vscode.window.tabGroups.activeTabGroup.tabs.length, 0, 'A project stays empty after all its tabs are closed');
   }
 
+  const sidebarWidth = await eventually(async () => {
+    const w = await width('sidebar');
+    return w > 0 && w;
+  }, 'Primary sidebar is open');
+  const auxWidth = await eventually(async () => {
+    const w = await width('auxiliarybar');
+    return w > 0 && w;
+  }, 'Secondary sidebar is open');
+  const testRoot = path.dirname(front.uri.fsPath);
+  const extraFolders = [];
+  for (let i = 1; i <= 4; i++) {
+    const dir = path.join(testRoot, `extra-${i}`);
+    await fs.mkdir(dir);
+    await fs.writeFile(path.join(dir, `extra-${i}.txt`), `extra ${i}`);
+    extraFolders.push(vscode.Uri.file(dir));
+  }
+  const baseCount = vscode.workspace.workspaceFolders.length;
+  assert.ok(vscode.workspace.updateWorkspaceFolders(baseCount, 0, ...extraFolders.map((uri) => ({ uri }))));
+  await eventually(() => vscode.workspace.workspaceFolders.length === baseCount + extraFolders.length,
+    'Added extra projects to reach 8 projects');
+  const extraIds = extraFolders.map((uri) => uri.toString());
+  const allProjectIds = [frontId, backendId, toolsId, ...extraIds];
+  for (const id of extraIds) {
+    await select(id);
+    assert.equal(await visibleGroupCount(), 1, 'Creating 7+ project groups keeps a single visible editor group');
+  }
+  await Promise.all([select(frontId), select(extraIds[0]), select(backendId), select(extraIds[2]), select(frontId)]);
+  for (let round = 0; round < 2; round++) {
+    for (const id of allProjectIds) {
+      await select(id);
+    }
+  }
+  assert.equal(await visibleGroupCount(), 1, 'Rapid switching across 8 projects does not split editor groups');
+  assert.ok(Math.abs((await width('sidebar')) - sidebarWidth) <= 2, 'Primary sidebar keeps its width across 8 projects');
+  assert.ok(Math.abs((await width('auxiliarybar')) - auxWidth) <= 2, 'Secondary sidebar keeps its width across 8 projects');
+  assert.ok(vscode.workspace.updateWorkspaceFolders(baseCount, extraFolders.length));
+  await eventually(() => vscode.workspace.workspaceFolders.length === baseCount, 'Removed extra test projects');
+
+  const registeredCommands = await vscode.commands.getCommands(true);
+  assert.ok(registeredCommands.includes('orcal.scanProjects'), 'Scan Folder command is registered');
+  assert.ok(registeredCommands.includes('orcal.openWorkspace'), 'Open Workspace command is registered');
+  const scanRoot = path.join(testRoot, 'scan-root');
+  await fs.mkdir(path.join(scanRoot, 'scanned-git', '.git'), { recursive: true });
+  await fs.mkdir(path.join(scanRoot, 'scanned-node'), { recursive: true });
+  await fs.writeFile(path.join(scanRoot, 'scanned-node', 'package.json'), '{}');
+  await fs.mkdir(path.join(scanRoot, 'group', 'nested-rust'), { recursive: true });
+  await fs.writeFile(path.join(scanRoot, 'group', 'nested-rust', 'Cargo.toml'), '[package]');
+  await fs.mkdir(path.join(scanRoot, 'node_modules', 'ignored-pkg'), { recursive: true });
+  await fs.writeFile(path.join(scanRoot, 'node_modules', 'ignored-pkg', 'package.json'), '{}');
+  await fs.mkdir(path.join(scanRoot, '.hidden-proj', '.git'), { recursive: true });
+  const scan = vscode.commands.executeCommand('orcal.scanProjects', vscode.Uri.file(scanRoot));
+  await pickerText('Add Scanned Projects');
+  await pressEnter();
+  await scan;
+  await eventually(() => vscode.workspace.workspaceFolders.length === baseCount + 3,
+    'Scan added the three discovered project folders');
+  const scannedNames = vscode.workspace.workspaceFolders.slice(baseCount).map(({ name }) => name).sort();
+  assert.deepEqual(scannedNames, ['nested-rust', 'scanned-git', 'scanned-node']);
+  assert.ok(vscode.workspace.updateWorkspaceFolders(baseCount, 3));
+  await eventually(() => vscode.workspace.workspaceFolders.length === baseCount, 'Removed scanned test projects');
+
+  const frontGit = path.join(front.uri.fsPath, '.git');
+  const branchLabels = async () => (await debugCommand(sidebarTarget, 'Runtime.evaluate', {
+    expression: `(() => {
+      const view = document.querySelector('#active-frame')?.contentDocument ?? document;
+      return [...view.querySelectorAll('#projects .branch-name')].map((node) => node.textContent);
+    })()`,
+    returnByValue: true
+  })).result.value ?? [];
+  await fs.mkdir(frontGit, { recursive: true });
+  await fs.writeFile(path.join(frontGit, 'HEAD'), 'ref: refs/heads/feature/orcal-branch\n');
+  await eventually(async () => (await branchLabels()).includes('feature/orcal-branch'),
+    'Sidebar displays the project Git branch');
+  await fs.writeFile(path.join(frontGit, 'HEAD'), 'ref: refs/heads/main\n');
+  await eventually(async () => (await branchLabels()).includes('main'),
+    'Sidebar updates the project Git branch live');
+  await fs.rm(frontGit, { recursive: true, force: true });
+
   frontOne.dispose();
   backendTerminal.dispose();
   toolsTerminal.dispose();

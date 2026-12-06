@@ -2,14 +2,22 @@
   "name": "orcal-projects",
   "displayName": "Orcal Projects",
   "description": "Switch between local VS Code projects, their files, and native terminal tabs.",
-  "version": "0.8.5",
+  "version": "0.8.8",
   "publisher": "mhungo",
-  "engines": { "vscode": "^1.106.0" },
-  "categories": ["Other"],
+  "engines": {
+    "vscode": "^1.106.0"
+  },
+  "categories": [
+    "Other"
+  ],
   "main": "./out/extension.js",
   "icon": "media/orcal-icon.png",
-  "extensionKind": ["ui"],
-  "activationEvents": ["onStartupFinished"],
+  "extensionKind": [
+    "ui"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
   "capabilities": {
     "virtualWorkspaces": false,
     "untrustedWorkspaces": {
@@ -22,88 +30,417 @@
       "terminal.integrated.persistentSessionReviveProcess": "onExitAndWindowClose"
     },
     "colors": [
-      { "id": "orcal.projectSky", "description": "Orcal project accent: Sky", "defaults": { "light": "#006f9c", "dark": "#60c1f4", "highContrast": "#82d4ff", "highContrastLight": "#005577" } },
-      { "id": "orcal.projectViolet", "description": "Orcal project accent: Violet", "defaults": { "light": "#7141a8", "dark": "#c0a0fa", "highContrast": "#dfcdff", "highContrastLight": "#5b278e" } },
-      { "id": "orcal.projectMint", "description": "Orcal project accent: Mint", "defaults": { "light": "#167144", "dark": "#74d8a2", "highContrast": "#a6ffc8", "highContrastLight": "#06532e" } },
-      { "id": "orcal.projectAmber", "description": "Orcal project accent: Amber", "defaults": { "light": "#865b00", "dark": "#f5c361", "highContrast": "#ffdf82", "highContrastLight": "#694500" } },
-      { "id": "orcal.projectRose", "description": "Orcal project accent: Rose", "defaults": { "light": "#a03867", "dark": "#f486b6", "highContrast": "#ffb9d4", "highContrastLight": "#84224e" } },
-      { "id": "orcal.projectIndigo", "description": "Orcal project accent: Indigo", "defaults": { "light": "#455abd", "dark": "#879cff", "highContrast": "#b3c1ff", "highContrastLight": "#3047a7" } },
-      { "id": "orcal.projectTeal", "description": "Orcal project accent: Teal", "defaults": { "light": "#007772", "dark": "#48ccc7", "highContrast": "#91fff1", "highContrastLight": "#005d58" } },
-      { "id": "orcal.projectCopper", "description": "Orcal project accent: Copper", "defaults": { "light": "#a44918", "dark": "#ffa36f", "highContrast": "#ffcca6", "highContrastLight": "#79350a" } },
-      { "id": "orcal.projectLime", "description": "Orcal project accent: Lime", "defaults": { "light": "#516c09", "dark": "#bbd65e", "highContrast": "#e4ff93", "highContrastLight": "#415509" } },
-      { "id": "orcal.projectOrchid", "description": "Orcal project accent: Orchid", "defaults": { "light": "#8b3592", "dark": "#df82e7", "highContrast": "#f5b6ff", "highContrastLight": "#6b1e73" } },
-      { "id": "orcal.projectCoral", "description": "Orcal project accent: Coral", "defaults": { "light": "#aa3934", "dark": "#ff8982", "highContrast": "#ffbab3", "highContrastLight": "#862620" } },
-      { "id": "orcal.projectSlate", "description": "Orcal project accent: Slate", "defaults": { "light": "#566579", "dark": "#aebed2", "highContrast": "#deebff", "highContrastLight": "#3d4d61" } }
+      {
+        "id": "orcal.projectSky",
+        "description": "Orcal project accent: Sky",
+        "defaults": {
+          "light": "#006f9c",
+          "dark": "#60c1f4",
+          "highContrast": "#82d4ff",
+          "highContrastLight": "#005577"
+        }
+      },
+      {
+        "id": "orcal.projectViolet",
+        "description": "Orcal project accent: Violet",
+        "defaults": {
+          "light": "#7141a8",
+          "dark": "#c0a0fa",
+          "highContrast": "#dfcdff",
+          "highContrastLight": "#5b278e"
+        }
+      },
+      {
+        "id": "orcal.projectMint",
+        "description": "Orcal project accent: Mint",
+        "defaults": {
+          "light": "#167144",
+          "dark": "#74d8a2",
+          "highContrast": "#a6ffc8",
+          "highContrastLight": "#06532e"
+        }
+      },
+      {
+        "id": "orcal.projectAmber",
+        "description": "Orcal project accent: Amber",
+        "defaults": {
+          "light": "#865b00",
+          "dark": "#f5c361",
+          "highContrast": "#ffdf82",
+          "highContrastLight": "#694500"
+        }
+      },
+      {
+        "id": "orcal.projectRose",
+        "description": "Orcal project accent: Rose",
+        "defaults": {
+          "light": "#a03867",
+          "dark": "#f486b6",
+          "highContrast": "#ffb9d4",
+          "highContrastLight": "#84224e"
+        }
+      },
+      {
+        "id": "orcal.projectIndigo",
+        "description": "Orcal project accent: Indigo",
+        "defaults": {
+          "light": "#455abd",
+          "dark": "#879cff",
+          "highContrast": "#b3c1ff",
+          "highContrastLight": "#3047a7"
+        }
+      },
+      {
+        "id": "orcal.projectTeal",
+        "description": "Orcal project accent: Teal",
+        "defaults": {
+          "light": "#007772",
+          "dark": "#48ccc7",
+          "highContrast": "#91fff1",
+          "highContrastLight": "#005d58"
+        }
+      },
+      {
+        "id": "orcal.projectCopper",
+        "description": "Orcal project accent: Copper",
+        "defaults": {
+          "light": "#a44918",
+          "dark": "#ffa36f",
+          "highContrast": "#ffcca6",
+          "highContrastLight": "#79350a"
+        }
+      },
+      {
+        "id": "orcal.projectLime",
+        "description": "Orcal project accent: Lime",
+        "defaults": {
+          "light": "#516c09",
+          "dark": "#bbd65e",
+          "highContrast": "#e4ff93",
+          "highContrastLight": "#415509"
+        }
+      },
+      {
+        "id": "orcal.projectOrchid",
+        "description": "Orcal project accent: Orchid",
+        "defaults": {
+          "light": "#8b3592",
+          "dark": "#df82e7",
+          "highContrast": "#f5b6ff",
+          "highContrastLight": "#6b1e73"
+        }
+      },
+      {
+        "id": "orcal.projectCoral",
+        "description": "Orcal project accent: Coral",
+        "defaults": {
+          "light": "#aa3934",
+          "dark": "#ff8982",
+          "highContrast": "#ffbab3",
+          "highContrastLight": "#862620"
+        }
+      },
+      {
+        "id": "orcal.projectSlate",
+        "description": "Orcal project accent: Slate",
+        "defaults": {
+          "light": "#566579",
+          "dark": "#aebed2",
+          "highContrast": "#deebff",
+          "highContrastLight": "#3d4d61"
+        }
+      }
     ],
     "viewsContainers": {
       "activitybar": [
-        { "id": "orcal-projects", "title": "Orcal Projects", "icon": "media/projects.svg" }
+        {
+          "id": "orcal-projects",
+          "title": "Orcal Projects",
+          "icon": "media/projects.svg"
+        }
       ],
       "secondarySidebar": [
-        { "id": "orcal-files", "title": "Project Files", "icon": "$(folder)" }
+        {
+          "id": "orcal-files",
+          "title": "Project Files",
+          "icon": "$(folder)"
+        }
       ]
     },
     "views": {
       "orcal-projects": [
-        { "id": "orcal.projects", "name": "Orcal Projects", "type": "webview", "icon": "media/projects.svg" }
+        {
+          "id": "orcal.projects",
+          "name": "Orcal Projects",
+          "type": "webview",
+          "icon": "media/projects.svg"
+        }
       ],
       "orcal-files": [
-        { "id": "orcal.projectFiles", "name": "Project Files", "icon": "$(folder)" }
+        {
+          "id": "orcal.projectFiles",
+          "name": "Project Files",
+          "icon": "$(folder)"
+        }
       ]
     },
     "commands": [
-      { "command": "orcal.addProject", "title": "Add Project Folders…", "category": "Orcal", "icon": "$(add)" },
-      { "command": "orcal.switchProject", "title": "Switch Project…", "category": "Orcal" },
-      { "command": "orcal.previousProject", "title": "Previous Project", "category": "Orcal" },
-      { "command": "orcal.toggleCompactProjects", "title": "Toggle Compact Project List", "category": "Orcal", "icon": "$(list-flat)" },
-      { "command": "orcal.revealProject", "title": "Reveal Project in Explorer…", "category": "Orcal" },
-      { "command": "orcal.showProjectFiles", "title": "Show Project Files", "category": "Orcal", "icon": "$(folder-opened)" },
-      { "command": "orcal.refreshProjectFiles", "title": "Refresh Project Files", "category": "Orcal", "icon": "$(refresh)" },
-      { "command": "orcal.revealProjectFile", "title": "Reveal in VS Code Explorer", "category": "Orcal", "icon": "$(go-to-file)" },
-      { "command": "orcal.findProjectFile", "title": "Find File in Active Project…", "category": "Orcal", "icon": "$(search)" },
-      { "command": "orcal.searchProject", "title": "Find in Project or Folder…", "category": "Orcal" },
-      { "command": "orcal.revealActiveProjectFile", "title": "Reveal Active File in Project Files", "category": "Orcal", "icon": "$(locate)" },
-      { "command": "orcal.copyProjectRelativePath", "title": "Copy Relative Path", "category": "Orcal" },
-      { "command": "orcal.newProjectFile", "title": "New File…", "category": "Orcal", "icon": "$(new-file)" },
-      { "command": "orcal.newProjectFolder", "title": "New Folder…", "category": "Orcal", "icon": "$(new-folder)" },
-      { "command": "orcal.renameProjectFile", "title": "Rename…", "category": "Orcal" },
-      { "command": "orcal.openTerminal", "title": "Open Project Terminal Tab…", "category": "Orcal" },
-      { "command": "orcal.newTerminal", "title": "New Project Terminal Tab…", "category": "Orcal" },
-      { "command": "orcal.runProjectTask", "title": "Run Task in Active Project…", "category": "Orcal" },
-      { "command": "orcal.removeProject", "title": "Remove Project from Workspace…", "category": "Orcal" },
-      { "command": "orcal.showHiddenProjects", "title": "Show Hidden Projects…", "category": "Orcal" },
-      { "command": "orcal.undoRemoveProject", "title": "Undo Remove Project", "category": "Orcal" },
-      { "command": "orcal.saveWorkspace", "title": "Save Project Workspace As…", "category": "Orcal", "icon": "$(save)" }
+      {
+        "command": "orcal.addProject",
+        "title": "Add Project Folders…",
+        "category": "Orcal",
+        "icon": "$(add)"
+      },
+      {
+        "command": "orcal.scanProjects",
+        "title": "Scan Folder for Projects…",
+        "category": "Orcal",
+        "icon": "$(folder-library)"
+      },
+      {
+        "command": "orcal.openWorkspace",
+        "title": "Open Project Workspace…",
+        "category": "Orcal",
+        "icon": "$(root-folder-opened)"
+      },
+      {
+        "command": "orcal.switchProject",
+        "title": "Switch Project…",
+        "category": "Orcal"
+      },
+      {
+        "command": "orcal.previousProject",
+        "title": "Previous Project",
+        "category": "Orcal"
+      },
+      {
+        "command": "orcal.toggleCompactProjects",
+        "title": "Toggle Compact Project List",
+        "category": "Orcal",
+        "icon": "$(list-flat)"
+      },
+      {
+        "command": "orcal.revealProject",
+        "title": "Reveal Project in Explorer…",
+        "category": "Orcal"
+      },
+      {
+        "command": "orcal.showProjectFiles",
+        "title": "Show Project Files",
+        "category": "Orcal",
+        "icon": "$(folder-opened)"
+      },
+      {
+        "command": "orcal.refreshProjectFiles",
+        "title": "Refresh Project Files",
+        "category": "Orcal",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "orcal.revealProjectFile",
+        "title": "Reveal in VS Code Explorer",
+        "category": "Orcal",
+        "icon": "$(go-to-file)"
+      },
+      {
+        "command": "orcal.findProjectFile",
+        "title": "Find File in Active Project…",
+        "category": "Orcal",
+        "icon": "$(search)"
+      },
+      {
+        "command": "orcal.searchProject",
+        "title": "Find in Project or Folder…",
+        "category": "Orcal"
+      },
+      {
+        "command": "orcal.revealActiveProjectFile",
+        "title": "Reveal Active File in Project Files",
+        "category": "Orcal",
+        "icon": "$(locate)"
+      },
+      {
+        "command": "orcal.copyProjectRelativePath",
+        "title": "Copy Relative Path",
+        "category": "Orcal"
+      },
+      {
+        "command": "orcal.newProjectFile",
+        "title": "New File…",
+        "category": "Orcal",
+        "icon": "$(new-file)"
+      },
+      {
+        "command": "orcal.newProjectFolder",
+        "title": "New Folder…",
+        "category": "Orcal",
+        "icon": "$(new-folder)"
+      },
+      {
+        "command": "orcal.renameProjectFile",
+        "title": "Rename…",
+        "category": "Orcal"
+      },
+      {
+        "command": "orcal.openTerminal",
+        "title": "Open Project Terminal Tab…",
+        "category": "Orcal"
+      },
+      {
+        "command": "orcal.newTerminal",
+        "title": "New Project Terminal Tab…",
+        "category": "Orcal"
+      },
+      {
+        "command": "orcal.runProjectTask",
+        "title": "Run Task in Active Project…",
+        "category": "Orcal"
+      },
+      {
+        "command": "orcal.removeProject",
+        "title": "Remove Project from Workspace…",
+        "category": "Orcal"
+      },
+      {
+        "command": "orcal.showHiddenProjects",
+        "title": "Show Hidden Projects…",
+        "category": "Orcal"
+      },
+      {
+        "command": "orcal.undoRemoveProject",
+        "title": "Undo Remove Project",
+        "category": "Orcal"
+      },
+      {
+        "command": "orcal.saveWorkspace",
+        "title": "Save Project Workspace As…",
+        "category": "Orcal",
+        "icon": "$(save)"
+      }
     ],
     "keybindings": [
-      { "command": "orcal.switchProject", "key": "ctrl+alt+j", "mac": "cmd+alt+j", "when": "workbenchState != empty" },
-      { "command": "orcal.previousProject", "key": "ctrl+alt+shift+j", "mac": "cmd+alt+shift+j", "when": "workbenchState != empty" },
-      { "command": "orcal.findProjectFile", "key": "ctrl+alt+p", "mac": "cmd+alt+p", "when": "workbenchState != empty" }
+      {
+        "command": "orcal.switchProject",
+        "key": "ctrl+alt+j",
+        "mac": "cmd+alt+j",
+        "when": "workbenchState != empty"
+      },
+      {
+        "command": "orcal.previousProject",
+        "key": "ctrl+alt+shift+j",
+        "mac": "cmd+alt+shift+j",
+        "when": "workbenchState != empty"
+      },
+      {
+        "command": "orcal.findProjectFile",
+        "key": "ctrl+alt+p",
+        "mac": "cmd+alt+p",
+        "when": "workbenchState != empty"
+      }
     ],
     "menus": {
       "view/title": [
-        { "command": "orcal.addProject", "when": "view == orcal.projects", "group": "navigation@1" },
-        { "command": "orcal.saveWorkspace", "when": "view == orcal.projects && workbenchState != empty", "group": "navigation@2" },
-        { "command": "orcal.showProjectFiles", "when": "view == orcal.projects && workbenchState != empty", "group": "navigation@3" },
-        { "command": "orcal.toggleCompactProjects", "when": "view == orcal.projects", "group": "1_view" },
-        { "command": "orcal.findProjectFile", "when": "view == orcal.projectFiles", "group": "navigation@1" },
-        { "command": "orcal.revealActiveProjectFile", "when": "view == orcal.projectFiles", "group": "2_view@1" },
-        { "command": "orcal.refreshProjectFiles", "when": "view == orcal.projectFiles", "group": "2_view@2" },
-        { "command": "orcal.newProjectFile", "when": "view == orcal.projectFiles", "group": "1_create@1" },
-        { "command": "orcal.newProjectFolder", "when": "view == orcal.projectFiles", "group": "1_create@2" }
+        {
+          "command": "orcal.addProject",
+          "when": "view == orcal.projects",
+          "group": "navigation@1"
+        },
+        {
+          "command": "orcal.saveWorkspace",
+          "when": "view == orcal.projects && workbenchState != empty",
+          "group": "navigation@2"
+        },
+        {
+          "command": "orcal.showProjectFiles",
+          "when": "view == orcal.projects && workbenchState != empty",
+          "group": "navigation@3"
+        },
+        {
+          "command": "orcal.scanProjects",
+          "when": "view == orcal.projects",
+          "group": "1_projects@1"
+        },
+        {
+          "command": "orcal.openWorkspace",
+          "when": "view == orcal.projects",
+          "group": "1_projects@2"
+        },
+        {
+          "command": "orcal.toggleCompactProjects",
+          "when": "view == orcal.projects",
+          "group": "2_view"
+        },
+        {
+          "command": "orcal.findProjectFile",
+          "when": "view == orcal.projectFiles",
+          "group": "navigation@1"
+        },
+        {
+          "command": "orcal.revealActiveProjectFile",
+          "when": "view == orcal.projectFiles",
+          "group": "2_view@1"
+        },
+        {
+          "command": "orcal.refreshProjectFiles",
+          "when": "view == orcal.projectFiles",
+          "group": "2_view@2"
+        },
+        {
+          "command": "orcal.newProjectFile",
+          "when": "view == orcal.projectFiles",
+          "group": "1_create@1"
+        },
+        {
+          "command": "orcal.newProjectFolder",
+          "when": "view == orcal.projectFiles",
+          "group": "1_create@2"
+        }
       ],
       "view/item/context": [
-        { "command": "orcal.revealProjectFile", "when": "view == orcal.projectFiles", "group": "navigation" },
-        { "command": "orcal.newProjectFile", "when": "view == orcal.projectFiles && viewItem == orcalFolder", "group": "1_create@1" },
-        { "command": "orcal.newProjectFolder", "when": "view == orcal.projectFiles && viewItem == orcalFolder", "group": "1_create@2" },
-        { "command": "orcal.renameProjectFile", "when": "view == orcal.projectFiles", "group": "2_edit@1" },
-        { "command": "orcal.copyProjectRelativePath", "when": "view == orcal.projectFiles", "group": "2_edit@2" },
-        { "command": "orcal.searchProject", "when": "view == orcal.projectFiles && viewItem == orcalFolder", "group": "3_search" }
+        {
+          "command": "orcal.revealProjectFile",
+          "when": "view == orcal.projectFiles",
+          "group": "navigation"
+        },
+        {
+          "command": "orcal.newProjectFile",
+          "when": "view == orcal.projectFiles && viewItem == orcalFolder",
+          "group": "1_create@1"
+        },
+        {
+          "command": "orcal.newProjectFolder",
+          "when": "view == orcal.projectFiles && viewItem == orcalFolder",
+          "group": "1_create@2"
+        },
+        {
+          "command": "orcal.renameProjectFile",
+          "when": "view == orcal.projectFiles",
+          "group": "2_edit@1"
+        },
+        {
+          "command": "orcal.copyProjectRelativePath",
+          "when": "view == orcal.projectFiles",
+          "group": "2_edit@2"
+        },
+        {
+          "command": "orcal.searchProject",
+          "when": "view == orcal.projectFiles && viewItem == orcalFolder",
+          "group": "3_search"
+        }
       ],
       "commandPalette": [
-        { "command": "orcal.revealProjectFile", "when": "false" },
-        { "command": "orcal.renameProjectFile", "when": "false" },
-        { "command": "orcal.copyProjectRelativePath", "when": "false" }
+        {
+          "command": "orcal.revealProjectFile",
+          "when": "false"
+        },
+        {
+          "command": "orcal.renameProjectFile",
+          "when": "false"
+        },
+        {
+          "command": "orcal.copyProjectRelativePath",
+          "when": "false"
+        }
       ]
     }
   },
@@ -125,6 +462,8 @@
     "typescript": "^6.0.3"
   },
   "overrides": {
-    "@vscode/vsce": { "minimatch": "^11.0.10" }
+    "@vscode/vsce": {
+      "minimatch": "^11.0.10"
+    }
   }
 }

@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { sep } from 'node:path';
+import { posix, relative, sep } from 'node:path';
 
 const activeProjectKey = 'orcal.activeProject';
 const hiddenProjectsKey = 'orcal.hiddenProjects';
@@ -9,6 +9,27 @@ const pinnedProjectsKey = 'orcal.pinnedProjects';
 const compactProjectsKey = 'orcal.compactProjects';
 const projectColorsKey = 'orcal.projectColors';
 const fileKey = (id: string) => `orcal.lastFile:${id}`;
+const ignoredScanDirs = new Set([
+  'node_modules', 'dist', 'build', 'out', 'target', 'vendor', 'venv',
+  '__pycache__', 'pods', 'coverage', 'tmp', 'temp'
+]);
+const projectMarkers = new Map<string, string>([
+  ['.git', 'Git'],
+  ['package.json', 'package.json'],
+  ['pyproject.toml', 'pyproject.toml'],
+  ['Cargo.toml', 'Cargo.toml'],
+  ['go.mod', 'go.mod'],
+  ['pom.xml', 'pom.xml'],
+  ['build.gradle', 'build.gradle'],
+  ['build.gradle.kts', 'build.gradle.kts'],
+  ['pubspec.yaml', 'pubspec.yaml'],
+  ['composer.json', 'composer.json'],
+  ['Gemfile', 'Gemfile'],
+  ['Makefile', 'Makefile'],
+  ['CMakeLists.txt', 'CMakeLists.txt'],
+  ['tsconfig.json', 'tsconfig.json']
+]);
+const byPath = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
 export const projectColors = [
   'Sky', 'Violet', 'Mint', 'Amber', 'Rose', 'Indigo',
@@ -203,6 +224,128 @@ export class Projects {
     } else {
       void vscode.window.showInformationMessage('The selected folders are already in this workspace.');
     }
+  }
+
+  async scan(rootUri?: vscode.Uri): Promise<void> {
+    if (vscode.env.remoteName) {
+      void vscode.window.showInformationMessage('Open a local VS Code window to add project folders.');
+      return;
+    }
+    const root = rootUri instanceof vscode.Uri && rootUri.scheme === 'file'
+      ? rootUri
+      : (await vscode.window.showOpenDialog({
+        title: 'Scan Folder for Projects',
+        openLabel: 'Scan Folder',
+        canSelectFiles: false,
+        canSelectFolders: true,
+        canSelectMany: false
+      }))?.[0];
+    if (!root || root.scheme !== 'file') return;
+
+    const discovered: Array<{ uri: vscode.Uri; markers: string[] }> = [];
+    const top = await this.inspectDirectory(root);
+    for (const dir of top.subdirs) {
+      const info = await this.inspectDirectory(dir);
+      if (info.markers.length) {
+        discovered.push({ uri: dir, markers: info.markers });
+        continue;
+      }
+      const nested: Array<{ uri: vscode.Uri; markers: string[] }> = [];
+      for (const child of info.subdirs) {
+        const childInfo = await this.inspectDirectory(child);
+        if (childInfo.markers.length) nested.push({ uri: child, markers: childInfo.markers });
+      }
+      if (nested.length) discovered.push(...nested);
+      else discovered.push({ uri: dir, markers: [] });
+    }
+
+    const existing = vscode.workspace.workspaceFolders ?? [];
+    const known = new Set(existing.map(({ uri }) => uri.toString()));
+    const candidates = discovered
+      .filter(({ uri }) => !known.has(uri.toString()))
+      .sort((a, b) => byPath.compare(relative(root.fsPath, a.uri.fsPath), relative(root.fsPath, b.uri.fsPath)));
+    if (!candidates.length) {
+      void vscode.window.showInformationMessage(discovered.length
+        ? 'All discovered folders are already in this workspace.'
+        : 'No project folders were found in the selected folder.');
+      return;
+    }
+
+    const anyMarkers = candidates.some(({ markers }) => markers.length > 0);
+    const picked = await vscode.window.showQuickPick(
+      candidates.map(({ uri, markers }) => ({
+        label: posix.basename(uri.path),
+        description: relative(root.fsPath, uri.fsPath),
+        detail: markers.length ? markers.join(' · ') : uri.fsPath,
+        picked: anyMarkers ? markers.length > 0 : true,
+        uri
+      })),
+      {
+        canPickMany: true,
+        matchOnDescription: true,
+        title: 'Add Scanned Projects',
+        placeHolder: 'Select project folders to add to this workspace'
+      }
+    );
+    if (!picked?.length) return;
+
+    const current = vscode.workspace.workspaceFolders ?? [];
+    const currentKnown = new Set(current.map(({ uri }) => uri.toString()));
+    const additions = picked
+      .filter(({ uri }) => uri.scheme === 'file' && !currentKnown.has(uri.toString()) && currentKnown.add(uri.toString()))
+      .map(({ uri }) => ({ uri }));
+    if (additions.length) {
+      await this.updateFolders(current.length, 0, additions);
+    }
+  }
+
+  async openWorkspace(targetUri?: vscode.Uri): Promise<void> {
+    if (vscode.env.remoteName) {
+      void vscode.window.showInformationMessage('Open a local VS Code window to open a workspace file.');
+      return;
+    }
+    const uri = targetUri instanceof vscode.Uri
+      ? targetUri
+      : (await vscode.window.showOpenDialog({
+        title: 'Open Project Workspace',
+        openLabel: 'Open Workspace',
+        canSelectFiles: true,
+        canSelectFolders: false,
+        canSelectMany: false,
+        filters: { 'VS Code Workspace': ['code-workspace'] }
+      }))?.[0];
+    if (!uri) return;
+    if (uri.scheme !== 'file' || !uri.path.toLowerCase().endsWith('.code-workspace')) {
+      throw new Error('Select a .code-workspace file.');
+    }
+    const stat = await vscode.workspace.fs.stat(uri).then((value) => value, () => undefined);
+    if (!stat || !(stat.type & vscode.FileType.File)) {
+      throw new Error('The workspace file could not be found.');
+    }
+    await vscode.commands.executeCommand('vscode.openFolder', uri, { forceNewWindow: false });
+  }
+
+  private async inspectDirectory(dir: vscode.Uri): Promise<{ markers: string[]; subdirs: vscode.Uri[] }> {
+    let entries: [string, vscode.FileType][];
+    try {
+      entries = await vscode.workspace.fs.readDirectory(dir);
+    } catch {
+      return { markers: [], subdirs: [] };
+    }
+    const markers: string[] = [];
+    const subdirs: vscode.Uri[] = [];
+    for (const [name, type] of entries) {
+      const marker = projectMarkers.get(name);
+      if (marker) {
+        markers.push(marker);
+      } else if (!(type & vscode.FileType.Directory) && /\.(?:sln|csproj)$/i.test(name)) {
+        markers.push(name);
+      }
+      if ((type & vscode.FileType.Directory) && !name.startsWith('.') && !ignoredScanDirs.has(name.toLowerCase())) {
+        subdirs.push(vscode.Uri.joinPath(dir, name));
+      }
+    }
+    return { markers, subdirs };
   }
 
   async remove(folder: vscode.WorkspaceFolder): Promise<void> {
