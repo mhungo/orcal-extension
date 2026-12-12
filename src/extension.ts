@@ -2,6 +2,7 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { Projects, projectColorToken } from './projects';
 import { ProjectsView } from './view';
+import { followTerminalBottom } from './terminalScroll';
 import { ProjectTerminals, projectKey, type TerminalOpenOptions } from './terminals';
 import { getAgentDisplayName, listSystemProcesses, type AgentKind } from './agentSessions';
 import { captureTmuxPane, readLiveAgentTranscript } from './agentTranscript';
@@ -1228,6 +1229,8 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     });
   }
+
+  context.subscriptions.push(followTerminalBottom());
 
   context.subscriptions.push(
     files,
