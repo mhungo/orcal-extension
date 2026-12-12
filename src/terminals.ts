@@ -10,6 +10,7 @@ import {
   buildAgentResumeCommand,
   detectAgentFromCommand,
   findDescendantAgentInProcesses,
+  listSystemProcesses,
   getAgentDefaultTitleSuffix,
   type AgentKind,
   type AutoResumeMode,
@@ -998,7 +999,10 @@ export class ProjectTerminals implements vscode.Disposable {
     return true;
   }
 
-  async resumePendingAgents(mode: AutoResumeMode = this.readAutoResumeMode()): Promise<number> {
+  async resumePendingAgents(
+    mode: AutoResumeMode = this.readAutoResumeMode(),
+    readProcesses: () => Promise<ProcessEntry[]> = listSystemProcesses
+  ): Promise<number> {
     if (!this.pendingAgentResumes.size) return 0;
     const pendingIds = new Set(this.pendingAgentResumes);
     this.pendingAgentResumes.clear();
@@ -1020,12 +1024,19 @@ export class ProjectTerminals implements vscode.Disposable {
       }
     }
 
+    // Reload Window keeps the shells and their agents alive. Typing the resume command there
+    // would send it to the running agent as a message.
+    const processes = await readProcesses();
+    let resumed = 0;
     for (const { record, terminal } of targets) {
       if (!vscode.window.terminals.includes(terminal) || !record.agent) continue;
+      const pid = await this.processId(terminal);
+      if (pid && findDescendantAgentInProcesses(pid, processes)) continue;
+      resumed++;
       const cmd = this.buildScopedResumeCommand(record, terminal, record.agent);
       this.executeInTerminal(terminal, cmd);
     }
-    return targets.length;
+    return resumed;
   }
 
   private buildScopedResumeCommand(
