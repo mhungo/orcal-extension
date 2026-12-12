@@ -19,6 +19,10 @@ Run **Orcal: Enable Exact Agent Resume** once to have `claude` and `agy` report 
 
 The status bar shows how much of the five hour and weekly limits of Antigravity (`agy`) and Claude Code (`claude`) is used, and the time left until each resets. The numbers come from `agy usage` and `claude -p /usage`; Orcal does not read sign-in tokens or call vendor APIs itself. Click an item to refresh, or turn it off with `orcal.quota.enabled`.
 
+## Agents at a glance
+
+Each project lists the agents in its terminals with their status (waiting for you, working, finished, saved), conversation title, last reply and age; click one to jump to it. **Only projects with agents** hides the rest. Titles are read from the history that `claude` and `agy` keep on this machine. An agent tab is renamed to `agy · <title>` the next time you switch to it; turn this off with `orcal.terminal.agentTabTitles`.
+
 ## Open and switch projects
 
 1. Opening a saved `.code-workspace` file shows **Orcal Projects** in the sidebar automatically. When opening a folder directly, select **Orcal Projects** in the Activity Bar. Folders already in your workspace appear automatically. Use **Add Project Folders…** to add more.

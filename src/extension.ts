@@ -12,6 +12,8 @@ import {
 } from './agentState';
 import { drainEvents, hooksInstalled, installHooks, removeHooks } from './sessionHooks';
 import { createQuotaStatus } from './quotaStatus';
+import { buildAgentRows, tabTitle, type AgentRow } from './agentBoard';
+import { ConversationReader, type ConversationInfo } from './agentTitles';
 import {
   createGitWorktree,
   getGitTopLevel,
@@ -525,6 +527,9 @@ export function activate(context: vscode.ExtensionContext): void {
   const readPreventEditorSplit = (): boolean =>
     vscode.workspace.getConfiguration('orcal.terminal').get<boolean>('preventEditorSplit', true) !== false;
 
+  const conversationReader = new ConversationReader();
+  let conversations = new Map<string, ConversationInfo>();
+  let agentRows = new Map<string, AgentRow[]>();
   const view = new ProjectsView(
     context.extensionUri,
     projects,
@@ -532,7 +537,8 @@ export function activate(context: vscode.ExtensionContext): void {
     branches,
     () => remoteConnect.isRunning(),
     readDropBehavior,
-    (id) => projectGitMeta.get(id)
+    (id) => projectGitMeta.get(id),
+    (id) => agentRows.get(id) ?? []
   );
   const files = new ProjectFiles(context.workspaceState, (root, uri, preview) => openProjectFile(root, uri, preview));
   const projectStatus = vscode.window.createStatusBarItem('orcal.activeProject', vscode.StatusBarAlignment.Left, 25);
@@ -642,10 +648,38 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   };
 
+  let updatingAgentBoard = false;
+  const updateAgentBoard = async () => {
+    if (updatingAgentBoard) return;
+    updatingAgentBoard = true;
+    try {
+      const sources = terminals.agentSources();
+      conversations = await conversationReader.read(sources.flatMap(({ kind, sessionId }) =>
+        sessionId ? [{ kind, sessionId }] : []));
+      const next = buildAgentRows(sources, conversations, Date.now());
+      if (JSON.stringify([...next]) !== JSON.stringify([...agentRows])) {
+        agentRows = next;
+        view.refresh();
+      }
+      if (!changingLayout &&
+        vscode.workspace.getConfiguration('orcal.terminal').get<boolean>('agentTabTitles', true) !== false) {
+        await terminals.applyAgentTitle((kind, sessionId) => {
+          const title = conversations.get(sessionId)?.title;
+          return title ? tabTitle(kind, title) : undefined;
+        });
+      }
+    } catch (error) {
+      console.warn('Orcal: could not update the agent list.', error);
+    } finally {
+      updatingAgentBoard = false;
+    }
+  };
+
   const agentPollInterval = setInterval(() => {
     void pollAgentProcesses();
     evaluateAgentStates();
     void syncAgentFallbackOutputs();
+    void updateAgentBoard();
   }, 2000);
   agentPollInterval.unref?.();
 

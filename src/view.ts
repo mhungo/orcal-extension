@@ -4,6 +4,7 @@ import type { Projects } from './projects';
 import type { ProjectBranches } from './git';
 import { ProjectTerminals, projectKey } from './terminals';
 import type { TerminalDropBehavior } from './terminalPath';
+import type { AgentRow } from './agentBoard';
 
 export class ProjectsView implements vscode.WebviewViewProvider {
   private view?: vscode.WebviewView;
@@ -17,7 +18,8 @@ export class ProjectsView implements vscode.WebviewViewProvider {
     private readonly branches: ProjectBranches,
     private readonly isRemoteConnected: () => boolean = () => false,
     private readonly getDropBehavior: () => TerminalDropBehavior = () => 'imagesAndExternal',
-    private readonly getProjectGitMeta: (id: string) => { changedFilesCount?: number; isWorktree?: boolean } | undefined = () => undefined
+    private readonly getProjectGitMeta: (id: string) => { changedFilesCount?: number; isWorktree?: boolean } | undefined = () => undefined,
+    private readonly getAgents: (id: string) => readonly AgentRow[] = () => []
   ) {}
 
   resolveWebviewView(view: vscode.WebviewView): void {
@@ -122,6 +124,7 @@ export class ProjectsView implements vscode.WebviewViewProvider {
     </button>
   </div>
   <input id="search" type="search" placeholder="Filter projects" aria-label="Filter projects" hidden>
+  <button id="agents-only" class="mode-pill" type="button" aria-pressed="false" hidden>Only projects with agents</button>
   <ul id="projects" aria-label="Workspace projects"></ul>
   <section id="empty" hidden>
     <p>Add folders to switch between projects and open their terminals.</p>
@@ -181,7 +184,8 @@ export class ProjectsView implements vscode.WebviewViewProvider {
         branch: this.branches.get(id),
         changedFilesCount: gitMeta?.changedFilesCount ?? 0,
         isWorktree: Boolean(gitMeta?.isWorktree),
-        sessionCount: counts.get(projectKey(id)) ?? 0
+        sessionCount: counts.get(projectKey(id)) ?? 0,
+        agents: this.getAgents(id)
       };
     });
     const hidden = this.projects.hiddenFolders;

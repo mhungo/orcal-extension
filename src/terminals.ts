@@ -1,3 +1,4 @@
+import type { AgentSource } from './agentBoard';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -32,6 +33,8 @@ interface TerminalRecord {
   name: string;
   color?: string;
   originalName?: string;
+  /** Last tab title taken from the conversation; a different name was chosen by the user. */
+  autoTitle?: string;
   pid?: number;
   titlePinned?: boolean;
   viewColumn?: number;
@@ -805,6 +808,53 @@ export class ProjectTerminals implements vscode.Disposable {
     return result;
   }
 
+  agentSources(): AgentSource[] {
+    return this.live().flatMap(({ record, terminal }) => {
+      const projectId = this.resolveProjectId(record.project);
+      if (!record.agent || !projectId) return [];
+      return [{
+        terminalId: record.id,
+        projectId,
+        terminal: terminal.name || record.name,
+        kind: record.agent.kind,
+        sessionId: record.agent.sessionId,
+        running: Boolean(record.agent.wasRunning),
+        activity: this.activityStates.get(record.id)?.state
+      }];
+    });
+  }
+
+  /**
+   * Names the terminal tab after its conversation. VS Code can only rename the active terminal,
+   * so other tabs get their title when the user switches to them.
+   */
+  async applyAgentTitle(titleFor: (kind: string, sessionId: string) => string | undefined): Promise<void> {
+    const terminal = vscode.window.activeTerminal;
+    const input = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
+    if (!terminal || !(input instanceof vscode.TabInputTerminal) ||
+      vscode.window.tabGroups.activeTabGroup.activeTab?.label !== terminal.name) return;
+    const entry = this.live().find((candidate) => candidate.terminal === terminal);
+    const agent = entry?.record.agent;
+    if (!entry || !agent?.wasRunning || !agent.sessionId) return;
+    const { record } = entry;
+    const projectId = this.resolveProjectId(record.project);
+    const folder = vscode.workspace.workspaceFolders?.find(({ uri }) => uri.toString() === projectId);
+    const automatic = record.autoTitle === record.name ||
+      (!record.originalName && Boolean(folder) && record.name.startsWith(`${folder!.name} · `));
+    if (!automatic || terminal.name !== record.name) return;
+    const title = titleFor(agent.kind, agent.sessionId);
+    if (!title) return;
+    const taken = new Set([...this.records.filter(({ id }) => id !== record.id)
+      .flatMap(({ name, originalName }) => [name, originalName]),
+      ...vscode.window.terminals.filter((other) => other !== terminal).map(({ name }) => name)]);
+    let name = title;
+    for (let number = 2; taken.has(name); number++) name = `${title} ${number}`;
+    if (name === record.name || !await this.setTitle(terminal, name)) return;
+    // Saved first: markTitlePinned builds the new record from the stored one.
+    await this.saveRecords([{ ...(this.records.find(({ id }) => id === record.id) ?? record), autoTitle: name }]);
+    await this.markTitlePinned(terminal, { ...record, autoTitle: name }, name);
+  }
+
   private readAutoResumeMode(): AutoResumeMode {
     const raw = vscode.workspace.getConfiguration('orcal.terminal').get<string>('autoResumeAgents', 'auto');
     if (raw === 'prompt' || raw === 'off') return raw;
@@ -1340,6 +1390,7 @@ export class ProjectTerminals implements vscode.Disposable {
         previous.originalName !== record.originalName ||
         previous.color !== record.color ||
         previous.titlePinned !== record.titlePinned ||
+        previous.autoTitle !== record.autoTitle ||
         previous.viewColumn !== record.viewColumn ||
         previous.slot !== record.slot ||
         prevAgentJson !== nextAgentJson

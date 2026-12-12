@@ -181,6 +181,11 @@
           "default": 5,
           "minimum": 1,
           "description": "Minutes between usage refreshes while the window is focused."
+        },
+        "orcal.terminal.agentTabTitles": {
+          "type": "boolean",
+          "default": true,
+          "description": "Name an agent terminal tab after its conversation, such as \"claude · Fix login\". A tab you renamed is left alone."
         }
       }
     },
