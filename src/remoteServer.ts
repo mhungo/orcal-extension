@@ -564,7 +564,7 @@ export class RemoteServer {
         const agent =
           rawAgent === undefined || rawAgent === null || rawAgent === ''
             ? undefined
-            : rawAgent === 'agy' || rawAgent === 'claude' || rawAgent === 'codex'
+            : rawAgent === 'agy' || rawAgent === 'claude' || rawAgent === 'codex' || rawAgent === 'omp'
               ? rawAgent
               : null;
         if (!projectId || agent === null) {
@@ -692,7 +692,7 @@ export class RemoteServer {
         const agent =
           rawAgent === undefined || rawAgent === null || rawAgent === ''
             ? undefined
-            : rawAgent === 'agy' || rawAgent === 'claude' || rawAgent === 'codex'
+            : rawAgent === 'agy' || rawAgent === 'claude' || rawAgent === 'codex' || rawAgent === 'omp'
               ? rawAgent
               : null;
         if (!projectId || !branchName || agent === null) {

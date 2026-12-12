@@ -280,6 +280,7 @@ button:focus-visible, input:focus-visible {
 }
 .agent-badge.agent-claude { color: var(--vscode-orcal-projectCopper, var(--vscode-terminal-ansiYellow)); }
 .agent-badge.agent-codex { color: var(--vscode-orcal-projectMint, var(--vscode-terminal-ansiGreen)); }
+.agent-badge.agent-omp { color: var(--vscode-terminal-ansiCyan); }
 .agent-badge.agent-agy { color: var(--vscode-orcal-projectViolet, var(--vscode-terminal-ansiMagenta)); }
 .agent-badge:not(.running) { opacity: 0.75; }
 .agent-state-pill {

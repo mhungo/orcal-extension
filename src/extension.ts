@@ -980,6 +980,20 @@ export function activate(context: vscode.ExtensionContext): void {
         resume: true
       },
       {
+        label: '$(hubot) Oh My Pi',
+        description: 'omp',
+        detail: 'Start a new interactive omp session in this project',
+        agentKind: 'omp',
+        resume: false
+      },
+      {
+        label: '$(history) Oh My Pi — Resume Last Session',
+        description: 'omp --continue',
+        detail: 'Continue the most recent omp session in this project directory',
+        agentKind: 'omp',
+        resume: true
+      },
+      {
         label: '$(hubot) Codex',
         description: 'codex',
         detail: 'Start a new interactive OpenAI Codex session in this project',
@@ -1554,7 +1568,7 @@ export function activate(context: vscode.ExtensionContext): void {
         ? projects.find(id)
         : (projects.find(projects.activeId) ?? await projects.pick('Choose a project for the AI Agent terminal'));
       if (!folder) return;
-      const validKind = kindArg === 'agy' || kindArg === 'claude' || kindArg === 'codex' ? kindArg : undefined;
+      const validKind = kindArg === 'agy' || kindArg === 'claude' || kindArg === 'codex' || kindArg === 'omp' ? kindArg : undefined;
       const agent = validKind
         ? { kind: validKind, resume: Boolean(resumeArg) }
         : await pickAgentChoice(`New AI Agent Terminal · ${folder.name}`);
@@ -1589,6 +1603,7 @@ export function activate(context: vscode.ExtensionContext): void {
         { label: '$(terminal) Open Terminal Only', description: 'Run setup script if configured', agentKind: undefined as AgentKind | undefined },
         { label: '$(hubot) Launch Claude Code in Worktree', description: 'claude', agentKind: 'claude' as AgentKind },
         { label: '$(hubot) Launch Codex in Worktree', description: 'codex', agentKind: 'codex' as AgentKind },
+        { label: '$(hubot) Launch Oh My Pi (omp) in Worktree', description: 'omp', agentKind: 'omp' as AgentKind },
         { label: '$(hubot) Launch Antigravity (agy) in Worktree', description: 'agy', agentKind: 'agy' as AgentKind },
       ], { title: `Worktree “${branchName}” — Launch Option` });
       if (!launchChoice) return;

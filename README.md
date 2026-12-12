@@ -21,7 +21,7 @@ The status bar shows how much of the five hour and weekly limits of Antigravity 
 
 ## Agents at a glance
 
-Each project lists the agents in its terminals with their status (waiting for you, working, finished, saved), conversation title, last reply and age; click one to jump to it. **Only projects with agents** hides the rest. Titles are read from the history that `claude` and `agy` keep on this machine. An agent tab is renamed to `agy · <title>` the next time you switch to it; turn this off with `orcal.terminal.agentTabTitles`.
+Each project lists the agents in its terminals with their status (waiting for you, working, finished, saved), conversation title, last reply and age; click one to jump to it. **Only projects with agents** hides the rest. `omp` is listed too: its conversation id comes from the session file the process holds open, so it needs no hook. Titles are read from the history that `claude`, `agy` and `omp` keep on this machine. An agent tab is renamed to `agy · <title>` the next time you switch to it; turn this off with `orcal.terminal.agentTabTitles`.
 
 ## Open and switch projects
 

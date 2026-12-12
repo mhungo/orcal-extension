@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import * as path from 'node:path';
 
-export type AgentKind = 'agy' | 'claude' | 'codex';
+export type AgentKind = 'agy' | 'claude' | 'codex' | 'omp';
 
 export type AutoResumeMode = 'auto' | 'prompt' | 'off';
 
@@ -31,6 +31,7 @@ const AGENT_DISPLAY_NAMES: Record<AgentKind, string> = {
   agy: 'Antigravity (agy)',
   claude: 'Claude Code',
   codex: 'Codex',
+  omp: 'Oh My Pi (omp)',
 };
 
 const NON_INTERACTIVE_SUBCOMMANDS: Record<AgentKind, ReadonlySet<string>> = {
@@ -91,6 +92,21 @@ const NON_INTERACTIVE_SUBCOMMANDS: Record<AgentKind, ReadonlySet<string>> = {
     'features',
     'help',
   ]),
+  omp: new Set([
+    '__omp_worker_daemon',
+    'acp',
+    'agents',
+    'config',
+    'help',
+    'install',
+    'login',
+    'logout',
+    'models',
+    'plugin',
+    'stats',
+    'update',
+    'usage',
+  ]),
 };
 
 const NON_INTERACTIVE_FLAGS = new Set([
@@ -115,6 +131,7 @@ export function getAgentDisplayName(kind: AgentKind): string {
 export function getAgentDefaultTitleSuffix(kind: AgentKind): string {
   if (kind === 'claude') return 'Claude';
   if (kind === 'codex') return 'Codex';
+  if (kind === 'omp') return 'Omp';
   return 'Agy';
 }
 
@@ -195,6 +212,7 @@ function classifyBinaryToken(token: string): AgentKind | undefined {
   if (base === 'agy' || base === 'antigravity') return 'agy';
   if (base === 'claude' || base === 'claude-code') return 'claude';
   if (base === 'codex') return 'codex';
+  if (base === 'omp') return 'omp';
 
   // Also detect node/bun executing an installed agent entrypoint path (e.g. .../@anthropic-ai/claude-code/cli.js)
   const lower = normalized.toLowerCase();
@@ -240,6 +258,7 @@ function extractAgentFromSegment(tokens: readonly string[]): DetectedAgentComman
     if (pkg === 'claude' || pkg.startsWith('@anthropic-ai/claude-code')) kind = 'claude';
     else if (pkg === 'codex' || pkg.startsWith('@openai/codex')) kind = 'codex';
     else if (pkg === 'agy') kind = 'agy';
+    else if (pkg === 'omp') kind = 'omp';
     idx++;
   } else if (headBase === 'node' || headBase === 'bun') {
     idx++;
@@ -288,7 +307,9 @@ function extractAgentFromSegment(tokens: readonly string[]): DetectedAgentComman
   } else {
     const idFlags = kind === 'agy'
       ? new Set(['-r', '--resume', '--conversation'])
-      : new Set(['-r', '--resume']);
+      : kind === 'omp'
+        ? new Set(['-r', '--resume', '--session-id'])
+        : new Set(['-r', '--resume']);
     for (let i = 0; i < args.length; i++) {
       const arg = args[i];
       const eq = arg.indexOf('=');
@@ -350,6 +371,8 @@ export function buildAgentResumeCommand(
       return id ? `agy --resume ${quoteResumeArg(id, shell, platform)}` : 'agy --continue';
     case 'claude':
       return id ? `claude --resume ${quoteResumeArg(id, shell, platform)}` : 'claude --continue';
+    case 'omp':
+      return id ? `omp --resume ${quoteResumeArg(id, shell, platform)}` : 'omp --continue';
     case 'codex':
       return id ? `codex resume ${quoteResumeArg(id, shell, platform)}` : 'codex resume --last';
   }

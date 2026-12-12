@@ -53,6 +53,27 @@ export function parseClaudeTail(raw: string): ConversationInfo {
   return { title: title ?? prompt, preview };
 }
 
+/** Takes the title and newest assistant text from an `omp` session file. */
+export function parseOmpSession(head: string, tail: string): ConversationInfo {
+  let title: string | undefined;
+  let preview: string | undefined;
+  for (const line of `${head.split('\n', 1)[0]}\n${tail}`.split('\n')) {
+    let entry: any;
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (entry?.type === 'title' || entry?.type === 'title_change') title = oneLine(entry.title, 80) ?? title;
+    else if (entry?.type === 'message' && entry.message?.role === 'assistant' && Array.isArray(entry.message.content)) {
+      for (const part of entry.message.content) {
+        if (part?.type === 'text') preview = oneLine(part.text, 160) ?? preview;
+      }
+    }
+  }
+  return { title, preview };
+}
+
 /** Rows of Antigravity's `conversation_summaries` table, as printed by `sqlite3 -json`. */
 export function parseAgySummaries(output: string): Map<string, ConversationInfo> {
   const result = new Map<string, ConversationInfo>();
@@ -77,6 +98,7 @@ export function parseAgySummaries(output: string): Map<string, ConversationInfo>
 export class ConversationReader {
   private readonly claudeFiles = new Map<string, string>();
   private readonly claudeCache = new Map<string, ConversationInfo>();
+  private readonly ompFiles = new Map<string, string>();
 
   constructor(private readonly home = os.homedir()) {}
 
@@ -87,7 +109,41 @@ export class ConversationReader {
       const info = await this.readClaude(sessionId).catch(() => undefined);
       if (info) result.set(sessionId, info);
     }));
+    await Promise.all(valid.filter(({ kind }) => kind === 'omp').map(async ({ sessionId }) => {
+      const info = await this.readOmp(sessionId).catch(() => undefined);
+      if (info) result.set(sessionId, info);
+    }));
     return result;
+  }
+
+  private async readOmp(sessionId: string): Promise<ConversationInfo | undefined> {
+    let file = this.ompFiles.get(sessionId);
+    if (!file) {
+      const root = path.join(this.home, '.omp', 'agent', 'sessions');
+      for (const directory of await fs.readdir(root).catch(() => [] as string[])) {
+        const names = await fs.readdir(path.join(root, directory)).catch(() => [] as string[]);
+        const name = names.find((entry) => entry.endsWith(`_${sessionId}.jsonl`));
+        if (name) file = path.join(root, directory, name);
+      }
+      if (!file) return;
+      this.ompFiles.set(sessionId, file);
+    }
+    const stat = await fs.stat(file);
+    const handle = await fs.open(file, 'r');
+    try {
+      const chunk = async (length: number, position: number) => {
+        const buffer = Buffer.alloc(length);
+        await handle.read(buffer, 0, length, position);
+        return buffer.toString('utf8');
+      };
+      const length = Math.min(stat.size, TAIL_BYTES);
+      return {
+        ...parseOmpSession(await chunk(Math.min(stat.size, 4096), 0), await chunk(length, stat.size - length)),
+        updatedAt: stat.mtimeMs
+      };
+    } finally {
+      await handle.close();
+    }
   }
 
   private async readClaude(sessionId: string): Promise<ConversationInfo | undefined> {

@@ -19,6 +19,7 @@ import {
   type ProcessEntry
 } from './agentSessions';
 import type { HookSession } from './sessionHooks';
+import { readOmpSessionId } from './ompSession';
 
 const projectTag = 'ORCAL_PROJECT_ID';
 const sessionTag = 'ORCAL_TERMINAL_ID';
@@ -975,7 +976,9 @@ export class ProjectTerminals implements vscode.Disposable {
       if (detected) {
         const prev = record.agent;
         const hooked = prev?.kind === detected.kind && prev.hooked;
-        const nextSessionId = (hooked ? prev.sessionId : detected.sessionId) ??
+        // Read on every pass: /new and /resume switch conversations inside one omp process.
+        const openId = detected.kind === 'omp' ? await readOmpSessionId(pid, processes) : undefined;
+        const nextSessionId = openId ?? (hooked ? prev.sessionId : detected.sessionId) ??
           (prev?.kind === detected.kind ? prev.sessionId : undefined);
         if (!prev?.wasRunning || prev.kind !== detected.kind || prev.sessionId !== nextSessionId || record.pid !== pid) {
           const updated: TerminalRecord = {
