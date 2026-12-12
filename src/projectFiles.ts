@@ -29,11 +29,21 @@ function entryId(root: vscode.Uri, uri: vscode.Uri): string {
   return `${root.toString()}|${uri.toString()}`;
 }
 
-export class ProjectFiles implements vscode.TreeDataProvider<FileEntry>, vscode.Disposable {
+export class ProjectFiles implements
+  vscode.TreeDataProvider<FileEntry>,
+  vscode.TreeDragAndDropController<FileEntry>,
+  vscode.Disposable {
+  readonly dragMimeTypes = ['text/uri-list'];
+  readonly dropMimeTypes: readonly string[] = [];
   private readonly changed = new vscode.EventEmitter<FileEntry[] | undefined>();
   readonly onDidChangeTreeData = this.changed.event;
   private readonly expanded = new Set<string>();
-  private readonly tree = vscode.window.createTreeView(viewId, { treeDataProvider: this, showCollapseAll: true });
+  private readonly tree = vscode.window.createTreeView(viewId, {
+    treeDataProvider: this,
+    dragAndDropController: this,
+    canSelectMany: true,
+    showCollapseAll: true
+  });
   private readonly listeners = [
     this.tree.onDidChangeVisibility(({ visible }) => {
       this.syncWatcher();
@@ -102,6 +112,16 @@ export class ProjectFiles implements vscode.TreeDataProvider<FileEntry>, vscode.
     item.iconPath = entry.directory ? vscode.ThemeIcon.Folder : vscode.ThemeIcon.File;
     if (!entry.directory) item.command = { command: 'orcal.openProjectFile', title: 'Open File', arguments: [entry] };
     return item;
+  }
+
+  handleDrag(source: readonly FileEntry[], dataTransfer: vscode.DataTransfer): void {
+    const uriList = source
+      .map((entry) => entry?.uri?.toString())
+      .filter((value): value is string => Boolean(value))
+      .join('\r\n');
+    if (uriList) {
+      dataTransfer.set('text/uri-list', new vscode.DataTransferItem(uriList));
+    }
   }
 
   async open(entry?: FileEntry): Promise<void> {

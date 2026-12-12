@@ -2,7 +2,7 @@
   "name": "orcal-projects",
   "displayName": "Orcal Projects",
   "description": "Switch between local VS Code projects, their files, and native terminal tabs.",
-  "version": "0.8.8",
+  "version": "0.8.14",
   "publisher": "mhungo",
   "engines": {
     "vscode": "^1.106.0"
@@ -28,6 +28,94 @@
   "contributes": {
     "configurationDefaults": {
       "terminal.integrated.persistentSessionReviveProcess": "onExitAndWindowClose"
+    },
+    "configuration": {
+      "title": "Orcal Projects",
+      "properties": {
+        "orcal.remoteConnect.port": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 65535,
+          "description": "TCP port for the Web Remote Connect HTTP/SSE server (0 = automatic ephemeral port)."
+        },
+        "orcal.remoteConnect.bindHost": {
+          "type": "string",
+          "default": "0.0.0.0",
+          "description": "Network interface address to bind for Web Remote Connect (use 0.0.0.0 for LAN access)."
+        },
+        "orcal.remoteConnect.defaultMode": {
+          "type": "string",
+          "enum": [
+            "lan",
+            "remote"
+          ],
+          "default": "lan",
+          "description": "Default connectivity mode when opening Web Remote Connect."
+        },
+        "orcal.remoteConnect.publicUrl": {
+          "type": "string",
+          "default": "",
+          "description": "Optional public HTTPS base URL (e.g., Tailscale Funnel or reverse proxy) for Remote Internet mode."
+        },
+        "orcal.remoteConnect.tunnelCommand": {
+          "type": "string",
+          "default": "",
+          "description": "Optional custom tunnel command template supporting {port} and {localUrl} placeholders for Remote Internet mode."
+        },
+        "orcal.remoteConnect.cloudflaredPath": {
+          "type": "string",
+          "default": "cloudflared",
+          "description": "Path or executable name for the cloudflared binary used in Remote Internet mode."
+        },
+        "orcal.remoteConnect.autoInstallCloudflared": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically download and manage the cloudflared binary inside extension storage when Remote (Internet) mode is activated."
+        },
+        "orcal.terminal.dropBehavior": {
+          "type": "string",
+          "enum": [
+            "imagesAndExternal",
+            "allFiles",
+            "openInOrcalTab",
+            "off"
+          ],
+          "enumDescriptions": [
+            "Block VS Code editor and insert shell link/path for dropped images and files outside the workspace; workspace code files open as tabs in Orcal.",
+            "Block VS Code editor for ALL files/images dropped while an Orcal terminal is focused and insert their shell link/path into the terminal (files clicked in Orcal Project Files still open in Orcal).",
+            "Do not redirect to terminal path, but keep dropped/opened files inside Orcal's project tab group instead of splitting into external VS Code editor groups.",
+            "Keep VS Code's default editor drop behavior (hold Shift while dropping to paste a path)."
+          ],
+          "default": "imagesAndExternal",
+          "description": "Controls what happens when files or images are dropped onto an active Orcal terminal tab without holding Shift."
+        },
+        "orcal.terminal.preventEditorSplit": {
+          "type": "boolean",
+          "default": true,
+          "description": "Prevent VS Code from splitting into a separate editor group when dropping or opening a file onto an Orcal terminal; merges the tab into Orcal's project group or redirects its path."
+        },
+        "orcal.terminal.autoResumeAgents": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "prompt",
+            "off"
+          ],
+          "enumDescriptions": [
+            "Automatically resume Claude Code (claude), Codex (codex), and Antigravity (agy) sessions in their restored project terminals after VS Code restarts.",
+            "Ask for confirmation before resuming interrupted AI coding agent sessions after VS Code restarts.",
+            "Do not auto-resume AI agent commands on startup (you can still resume from the terminal actions menu)."
+          ],
+          "default": "auto",
+          "description": "Controls how Orcal resumes interactive AI coding agent sessions (claude, codex, agy) when VS Code restarts."
+        },
+        "orcal.terminal.useTmuxPersistence": {
+          "type": "boolean",
+          "default": false,
+          "description": "When enabled and tmux is installed on macOS/Linux, launch new Orcal project terminals inside persistent tmux sessions so running CLI agents survive full VS Code restarts without interruption."
+        }
+      }
     },
     "colors": [
       {
@@ -292,6 +380,12 @@
         "category": "Orcal"
       },
       {
+        "command": "orcal.newAgentTerminal",
+        "title": "New AI Agent Terminal…",
+        "category": "Orcal",
+        "icon": "$(hubot)"
+      },
+      {
         "command": "orcal.runProjectTask",
         "title": "Run Task in Active Project…",
         "category": "Orcal"
@@ -316,6 +410,42 @@
         "title": "Save Project Workspace As…",
         "category": "Orcal",
         "icon": "$(save)"
+      },
+      {
+        "command": "orcal.connectRemote",
+        "title": "Web Remote Connect…",
+        "category": "Orcal",
+        "icon": "$(radio-tower)"
+      },
+      {
+        "command": "orcal.disconnectRemote",
+        "title": "Stop Web Remote Connect",
+        "category": "Orcal",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "orcal.sendPathToTerminal",
+        "title": "Send Path to Orcal Terminal",
+        "category": "Orcal",
+        "icon": "$(terminal)"
+      },
+      {
+        "command": "orcal.pasteImageToTerminal",
+        "title": "Paste Clipboard Image to Terminal",
+        "category": "Orcal",
+        "icon": "$(file-media)"
+      },
+      {
+        "command": "orcal.configureDropBehavior",
+        "title": "Terminal File Drop Mode…",
+        "category": "Orcal",
+        "icon": "$(settings-gear)"
+      },
+      {
+        "command": "orcal.openFileInOrcalTab",
+        "title": "Open File in Orcal Tab",
+        "category": "Orcal",
+        "icon": "$(go-to-file)"
       }
     ],
     "keybindings": [
@@ -336,6 +466,12 @@
         "key": "ctrl+alt+p",
         "mac": "cmd+alt+p",
         "when": "workbenchState != empty"
+      },
+      {
+        "command": "orcal.pasteImageToTerminal",
+        "key": "ctrl+alt+v",
+        "mac": "cmd+alt+v",
+        "when": "terminalFocus"
       }
     ],
     "menus": {
@@ -356,6 +492,11 @@
           "group": "navigation@3"
         },
         {
+          "command": "orcal.connectRemote",
+          "when": "view == orcal.projects",
+          "group": "navigation@4"
+        },
+        {
           "command": "orcal.scanProjects",
           "when": "view == orcal.projects",
           "group": "1_projects@1"
@@ -368,7 +509,17 @@
         {
           "command": "orcal.toggleCompactProjects",
           "when": "view == orcal.projects",
-          "group": "2_view"
+          "group": "2_view@1"
+        },
+        {
+          "command": "orcal.configureDropBehavior",
+          "when": "view == orcal.projects",
+          "group": "2_view@2"
+        },
+        {
+          "command": "orcal.newAgentTerminal",
+          "when": "view == orcal.projects && workbenchState != empty",
+          "group": "2_view@3"
         },
         {
           "command": "orcal.findProjectFile",
@@ -423,9 +574,24 @@
           "group": "2_edit@2"
         },
         {
+          "command": "orcal.sendPathToTerminal",
+          "when": "view == orcal.projectFiles",
+          "group": "2_edit@3"
+        },
+        {
           "command": "orcal.searchProject",
           "when": "view == orcal.projectFiles && viewItem == orcalFolder",
           "group": "3_search"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "orcal.sendPathToTerminal",
+          "group": "7_modification@1"
+        },
+        {
+          "command": "orcal.openFileInOrcalTab",
+          "group": "7_modification@2"
         }
       ],
       "commandPalette": [

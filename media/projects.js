@@ -6,9 +6,13 @@ const noResults = document.getElementById('no-results');
 const detail = document.getElementById('project-detail');
 const terminals = document.getElementById('terminals');
 const noTerminals = document.getElementById('no-terminals');
+const dropZone = document.getElementById('terminal-drop-zone');
 const showHidden = document.getElementById('show-hidden');
 const hiddenActive = document.getElementById('hidden-active');
-let state = { projects: [], active: undefined, sessions: [] };
+const connectRemote = document.getElementById('connect-remote');
+const connectLabel = connectRemote.querySelector('.connect-label');
+const dropModeBtn = document.getElementById('drop-mode');
+let state = { projects: [], active: undefined, sessions: [], remoteConnected: false, dropBehavior: 'imagesAndExternal' };
 let receivedState = false;
 
 search.value = vscode.getState()?.query ?? '';
@@ -35,6 +39,11 @@ document.getElementById('add').addEventListener('click', () => vscode.postMessag
 document.getElementById('scan').addEventListener('click', () => vscode.postMessage({ type: 'scan' }));
 document.getElementById('open-workspace').addEventListener('click', () => vscode.postMessage({ type: 'openWorkspace' }));
 showHidden.addEventListener('click', () => vscode.postMessage({ type: 'showHidden' }));
+connectRemote.addEventListener('click', () => vscode.postMessage({ type: 'connect' }));
+dropModeBtn.addEventListener('click', () => vscode.postMessage({ type: 'configureDrop' }));
+document.getElementById('new-agent-terminal')?.addEventListener('click', () => {
+  if (state.active) vscode.postMessage({ type: 'newAgentTerminal', id: state.active });
+});
 document.getElementById('new-terminal').addEventListener('click', () => {
   if (state.active) vscode.postMessage({ type: 'newTerminal', id: state.active });
 });
@@ -61,6 +70,20 @@ window.addEventListener('message', ({ data }) => {
     showHidden.textContent = state.hiddenCount ? `Show hidden projects (${state.hiddenCount})` : 'Show hidden projects';
     hiddenActive.hidden = !state.hiddenActive;
     hiddenActive.textContent = state.hiddenActive ? `${state.hiddenActive} is hidden from the list.` : '';
+    const connected = Boolean(state.remoteConnected);
+    connectRemote.classList.toggle('active', connected);
+    connectRemote.setAttribute('aria-pressed', String(connected));
+    connectLabel.textContent = connected ? 'Remote Live' : 'Connect';
+    const dropLabels = {
+      allFiles: { text: 'Drop: All→Link', title: 'All files dropped onto a focused Orcal terminal insert their link/path (click to change)' },
+      imagesAndExternal: { text: 'Drop: Img→Link', title: 'Images & external files dropped onto a focused Orcal terminal insert their link/path (click to change)' },
+      openInOrcalTab: { text: 'Drop: Orcal Tab', title: 'Dropped/opened files stay inside Orcal project tabs without splitting (click to change)' },
+      off: { text: 'Drop: VS Code', title: 'Default VS Code drop behavior — hold Shift to paste path (click to change)' }
+    };
+    const modeInfo = dropLabels[state.dropBehavior] ?? dropLabels.imagesAndExternal;
+    dropModeBtn.textContent = modeInfo.text;
+    dropModeBtn.title = modeInfo.title;
+    dropModeBtn.classList.toggle('active', state.dropBehavior === 'allFiles');
   }
 });
 vscode.postMessage({ type: 'ready' });
@@ -128,6 +151,10 @@ function renderTerminals() {
   replaceContent(terminals, state.sessions.map((session) => {
     const row = element('li', 'session');
     const unavailable = session.status === 'unavailable';
+    if (!unavailable) {
+      row.dataset.sessionId = session.id;
+      attachTerminalDropHandlers(row, () => ({ id: state.active, sessionId: session.id }));
+    }
     const label = unavailable ? `Options for unavailable terminal ${session.name}` : `Focus ${session.name}`;
     const button = action('item terminal-item', label, {
       type: unavailable ? 'terminalActions' : 'terminal', id: state.active, sessionId: session.id
@@ -136,6 +163,14 @@ function renderTerminals() {
     if (session.color) icon.dataset.color = session.color;
     icon.setAttribute('aria-hidden', 'true');
     button.append(icon, element('span', 'item-name', session.name));
+    if (session.agent) {
+      const badge = element('span', `agent-badge agent-${session.agent}`, session.agent);
+      if (session.agentRunning) badge.classList.add('running');
+      badge.title = session.agentRunning
+        ? `${session.agent} session active`
+        : `${session.agent} session saved (auto-resumable)`;
+      button.append(badge);
+    }
     if (session.status !== 'open') {
       button.append(element('span', `session-status ${session.status}`, unavailable ? 'Unavailable' : 'Running'));
     }
@@ -191,3 +226,105 @@ function element(tag, className, text) {
   if (text !== undefined) node.textContent = text;
   return node;
 }
+
+const MAX_DROPPED_IMAGE_BYTES = 20 * 1024 * 1024;
+let dragDepth = 0;
+
+function hasFilePayload(dt) {
+  if (!dt) return false;
+  const types = [...(dt.types ?? [])];
+  return types.includes('Files') || types.includes('text/uri-list') || types.includes('text/plain');
+}
+
+function readFileAsBase64(file) {
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const comma = result.indexOf(',');
+      resolve(comma >= 0 ? result.slice(comma + 1) : '');
+    };
+    reader.onerror = () => resolve('');
+    reader.readAsDataURL(file);
+  });
+}
+
+async function extractDropPayload(dt) {
+  const uriList = dt.getData('text/uri-list') || '';
+  const plain = dt.getData('text/plain') || '';
+  const paths = [];
+  const images = [];
+
+  if (dt.files && dt.files.length > 0) {
+    for (const file of dt.files) {
+      if (typeof file.path === 'string' && file.path.trim()) {
+        paths.push(file.path.trim());
+      } else if (!uriList && file.type && file.type.startsWith('image/') && file.size > 0 && file.size <= MAX_DROPPED_IMAGE_BYTES) {
+        const base64 = await readFileAsBase64(file);
+        if (base64) {
+          images.push({ name: file.name || 'image.png', mimeType: file.type, base64 });
+        }
+      }
+    }
+  }
+
+  return { uriList, plain, paths, images };
+}
+
+function clearDropHighlights() {
+  dragDepth = 0;
+  dropZone.hidden = true;
+  dropZone.classList.remove('active');
+  for (const el of document.querySelectorAll('.drop-target')) {
+    el.classList.remove('drop-target');
+  }
+}
+
+function attachTerminalDropHandlers(target, getTargetInfo) {
+  target.addEventListener('dragover', (event) => {
+    if (!state.active || !hasFilePayload(event.dataTransfer)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    event.dataTransfer.dropEffect = 'copy';
+    target.classList.add('drop-target');
+  });
+  target.addEventListener('dragleave', (event) => {
+    if (!target.contains(event.relatedTarget)) {
+      target.classList.remove('drop-target');
+    }
+  });
+  target.addEventListener('drop', async (event) => {
+    const info = getTargetInfo();
+    if (!info?.id || !hasFilePayload(event.dataTransfer)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const payload = await extractDropPayload(event.dataTransfer);
+    clearDropHighlights();
+    if (!payload.uriList && !payload.plain && !payload.paths.length && !payload.images.length) return;
+    vscode.postMessage({
+      type: 'dropFiles',
+      id: info.id,
+      sessionId: info.sessionId,
+      ...payload
+    });
+  });
+}
+
+attachTerminalDropHandlers(dropZone, () => ({ id: state.active }));
+attachTerminalDropHandlers(detail, () => ({ id: state.active }));
+
+document.addEventListener('dragenter', (event) => {
+  if (!state.active || !hasFilePayload(event.dataTransfer)) return;
+  dragDepth++;
+  dropZone.hidden = false;
+});
+document.addEventListener('dragleave', () => {
+  if (dragDepth > 0) dragDepth--;
+  if (dragDepth === 0) clearDropHighlights();
+});
+document.addEventListener('drop', () => {
+  clearDropHighlights();
+});
+document.addEventListener('dragend', () => {
+  clearDropHighlights();
+});

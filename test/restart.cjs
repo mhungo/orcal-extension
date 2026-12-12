@@ -57,6 +57,10 @@ async function testRestart() {
     await testReopenUnavailable(first, savedSession);
     return;
   }
+  if (process.env.ORCAL_RESTART_PHASE === 'prepare-agent' || process.env.ORCAL_RESTART_PHASE === 'restore-agent') {
+    await testAgentRestart(second);
+    return;
+  }
   const sessions = [[first, 1], [first, 2], [second, 1]];
   const names = sessions.map(([folder, number]) => `${folder.name} · Orcal ${number}`);
   const markers = sessions.map((_, index) => `orcal-persisted-output-${index + 1}`);
@@ -133,6 +137,52 @@ async function testReopenUnavailable(folder, savedSession) {
   assert.equal(reopened.creationOptions.cwd.toString(), project);
   assert.ok(group.tabs.some((tab) => tab.input instanceof vscode.TabInputTerminal && tab.label === name));
   assert.equal(vscode.window.tabGroups.all.length, groupCount, 'Reopen adds one tab to the existing editor group');
+}
+
+async function testAgentRestart(folder) {
+  const expectedName = `${folder.name} · Orcal 1`;
+  const logFile = process.env.ORCAL_AGENT_LOG;
+  if (process.env.ORCAL_RESTART_PHASE === 'prepare-agent') {
+    await vscode.commands.executeCommand('orcal.newTerminal', folder.uri.toString());
+    const term = await eventually(
+      () => vscode.window.terminals.find(({ name }) => name === expectedName) ? true : false,
+      'Opened Orcal terminal for agent restart test'
+    ).then(() => vscode.window.terminals.find(({ name }) => name === expectedName));
+    term.show();
+    await eventually(() => vscode.window.activeTerminal === term, 'Focused agent terminal');
+    term.sendText('claude -r sess-orcal-77', true);
+    await eventually(async () => {
+      try {
+        const log = await fs.readFile(logFile, 'utf8');
+        return log.includes('-r sess-orcal-77');
+      } catch {
+        return false;
+      }
+    }, 'Mock claude CLI started inside terminal');
+    // Allow child-process / shell-integration tracker to persist agent metadata before quit
+    await delay(1600);
+    await vscode.commands.executeCommand('workbench.view.explorer', { preserveFocus: true });
+    await assertSidebar('Explorer');
+    return;
+  }
+
+  // restore-agent phase: verify tab title restored AND claude --resume sess-orcal-77 auto-ran in project folder
+  await eventually(
+    () => Boolean(vscode.window.terminals.find(({ name }) => name === expectedName)),
+    'Agent terminal tab was revived with its Orcal project title'
+  );
+  const expectedCwd = await fs.realpath(folder.uri.fsPath);
+  await eventually(async () => {
+    try {
+      const lines = (await fs.readFile(logFile, 'utf8')).trim().split('\n');
+      return lines.some((line) => {
+        const [cwd, args] = line.split('\t');
+        return cwd === expectedCwd && args === '--resume sess-orcal-77';
+      });
+    } catch {
+      return false;
+    }
+  }, 'Orcal automatically resumed claude --resume sess-orcal-77 in the restored project folder');
 }
 
 async function assertMaximized() {
