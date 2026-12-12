@@ -564,6 +564,26 @@
         "title": "Refresh Agent Usage",
         "category": "Orcal",
         "icon": "$(refresh)"
+      },
+      {
+        "command": "orcal.openProjectFolderInTerminal",
+        "title": "Open in Orcal Terminal",
+        "category": "Orcal"
+      },
+      {
+        "command": "orcal.revealProjectFileInOS",
+        "title": "Reveal in Finder",
+        "category": "Orcal"
+      },
+      {
+        "command": "orcal.copyProjectPath",
+        "title": "Copy Path",
+        "category": "Orcal"
+      },
+      {
+        "command": "orcal.deleteProjectFile",
+        "title": "Delete",
+        "category": "Orcal"
       }
     ],
     "keybindings": [
@@ -688,12 +708,12 @@
         },
         {
           "command": "orcal.newProjectFile",
-          "when": "view == orcal.projectFiles && viewItem == orcalFolder",
+          "when": "view == orcal.projectFiles",
           "group": "1_create@1"
         },
         {
           "command": "orcal.newProjectFolder",
-          "when": "view == orcal.projectFiles && viewItem == orcalFolder",
+          "when": "view == orcal.projectFiles",
           "group": "1_create@2"
         },
         {
@@ -704,17 +724,37 @@
         {
           "command": "orcal.copyProjectRelativePath",
           "when": "view == orcal.projectFiles",
-          "group": "2_edit@2"
+          "group": "3_path@2"
         },
         {
           "command": "orcal.sendPathToTerminal",
           "when": "view == orcal.projectFiles",
-          "group": "2_edit@3"
+          "group": "4_orcal@1"
         },
         {
           "command": "orcal.searchProject",
           "when": "view == orcal.projectFiles && viewItem == orcalFolder",
-          "group": "3_search"
+          "group": "1_create@3"
+        },
+        {
+          "command": "orcal.revealProjectFileInOS",
+          "when": "view == orcal.projectFiles",
+          "group": "navigation@2"
+        },
+        {
+          "command": "orcal.openProjectFolderInTerminal",
+          "when": "view == orcal.projectFiles",
+          "group": "navigation@3"
+        },
+        {
+          "command": "orcal.copyProjectPath",
+          "when": "view == orcal.projectFiles",
+          "group": "3_path@1"
+        },
+        {
+          "command": "orcal.deleteProjectFile",
+          "when": "view == orcal.projectFiles",
+          "group": "2_edit@2"
         }
       ],
       "explorer/context": [
@@ -745,6 +785,22 @@
         },
         {
           "command": "orcal.copyProjectRelativePath",
+          "when": "false"
+        },
+        {
+          "command": "orcal.openProjectFolderInTerminal",
+          "when": "false"
+        },
+        {
+          "command": "orcal.revealProjectFileInOS",
+          "when": "false"
+        },
+        {
+          "command": "orcal.copyProjectPath",
+          "when": "false"
+        },
+        {
+          "command": "orcal.deleteProjectFile",
           "when": "false"
         }
       ]

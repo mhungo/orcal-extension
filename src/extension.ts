@@ -1280,6 +1280,18 @@ export function activate(context: vscode.ExtensionContext): void {
     fileCommand('orcal.newProjectFile', (entry) => files.create(entry, false)),
     fileCommand('orcal.newProjectFolder', (entry) => files.create(entry, true)),
     fileCommand('orcal.renameProjectFile', async (entry) => { if (entry) await files.rename(entry); }),
+    fileCommand('orcal.copyProjectPath', async (entry) => { if (entry) await files.copyPath(entry); }),
+    fileCommand('orcal.revealProjectFileInOS', async (entry) => { if (entry) await files.revealInFileManager(entry); }),
+    fileCommand('orcal.deleteProjectFile', async (entry) => { if (entry) await files.delete(entry); }),
+    fileCommand('orcal.openProjectFolderInTerminal', async (entry) => {
+      if (!entry) return;
+      const directory = files.folderOf(entry).fsPath;
+      const folder = projects.find(entry.root.toString());
+      if (!folder) return;
+      // An Orcal terminal, so that agents started there show up in the sidebar.
+      const initialCommand = `cd ${quotePathForShell(directory, vscode.env.shell)}`;
+      await layout(() => select(folder, { terminal: { create: true, initialCommand } }));
+    }),
     vscode.commands.registerCommand('orcal.addProject', () => run(() => projects.add())),
     vscode.commands.registerCommand('orcal.enableSessionHooks', () => run(async () => {
       const installed = await installHooks();
