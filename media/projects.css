@@ -359,3 +359,12 @@ button:focus-visible, input:focus-visible {
 .status-saved { color: var(--vscode-descriptionForeground); }
 #agents-only { margin: 0 0 6px; }
 #agents-only[hidden] { display: none; }
+
+/* The header and the terminals stay put; only the project list scrolls. */
+html, body { height: 100%; }
+body { display: flex; flex-direction: column; overflow: hidden; }
+body > * { flex: none; }
+#projects { flex: 1 1 0; min-height: 90px; overflow-y: auto; }
+#project-detail { max-height: 45%; overflow-y: auto; }
+#project-detail .section-header { position: sticky; top: 0; z-index: 1; background: var(--vscode-sideBar-background); }
+#empty, #no-results { overflow-y: auto; }
