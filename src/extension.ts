@@ -11,6 +11,7 @@ import {
   type AgentAlertMode
 } from './agentState';
 import { drainEvents, hooksInstalled, installHooks, removeHooks } from './sessionHooks';
+import { createQuotaStatus } from './quotaStatus';
 import {
   createGitWorktree,
   getGitTopLevel,
@@ -1166,6 +1167,7 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   if (context.extensionMode === vscode.ExtensionMode.Production) {
+    context.subscriptions.push(createQuotaStatus());
     void run(async () => {
       if (await hooksInstalled()) {
         await installHooks();

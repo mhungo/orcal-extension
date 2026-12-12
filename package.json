@@ -170,6 +170,17 @@
             ".env.local"
           ],
           "description": "Relative paths of untracked files to copy from the main repository into newly created Git worktrees."
+        },
+        "orcal.quota.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show Claude Code and Antigravity plan usage and reset countdown in the status bar."
+        },
+        "orcal.quota.refreshMinutes": {
+          "type": "number",
+          "default": 5,
+          "minimum": 1,
+          "description": "Minutes between usage refreshes while the window is focused."
         }
       }
     },
@@ -542,6 +553,12 @@
         "command": "orcal.disableSessionHooks",
         "title": "Disable Exact Agent Resume",
         "category": "Orcal"
+      },
+      {
+        "command": "orcal.refreshQuota",
+        "title": "Refresh Agent Usage",
+        "category": "Orcal",
+        "icon": "$(refresh)"
       }
     ],
     "keybindings": [
