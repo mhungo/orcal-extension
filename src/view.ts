@@ -3,6 +3,7 @@ import * as vscode from 'vscode';
 import type { Projects } from './projects';
 import type { ProjectBranches } from './git';
 import { ProjectTerminals, projectKey } from './terminals';
+import type { TerminalDropBehavior } from './terminalPath';
 
 export class ProjectsView implements vscode.WebviewViewProvider {
   private view?: vscode.WebviewView;
@@ -13,7 +14,9 @@ export class ProjectsView implements vscode.WebviewViewProvider {
     private readonly extensionUri: vscode.Uri,
     private readonly projects: Projects,
     private readonly terminals: ProjectTerminals,
-    private readonly branches: ProjectBranches
+    private readonly branches: ProjectBranches,
+    private readonly isRemoteConnected: () => boolean = () => false,
+    private readonly getDropBehavior: () => TerminalDropBehavior = () => 'imagesAndExternal'
   ) {}
 
   resolveWebviewView(view: vscode.WebviewView): void {
@@ -38,6 +41,10 @@ export class ProjectsView implements vscode.WebviewViewProvider {
         void vscode.commands.executeCommand('orcal.openWorkspace');
       } else if (message.type === 'showHidden') {
         void vscode.commands.executeCommand('orcal.showHiddenProjects');
+      } else if (message.type === 'connect') {
+        void vscode.commands.executeCommand('orcal.connectRemote');
+      } else if (message.type === 'configureDrop') {
+        void vscode.commands.executeCommand('orcal.configureDropBehavior');
       } else if ('id' in message && typeof message.id === 'string') {
         switch (message.type) {
           case 'switch':
@@ -58,8 +65,14 @@ export class ProjectsView implements vscode.WebviewViewProvider {
           case 'newTerminal':
             void vscode.commands.executeCommand('orcal.newTerminal', message.id);
             break;
+          case 'newAgentTerminal':
+            void vscode.commands.executeCommand('orcal.newAgentTerminal', message.id);
+            break;
           case 'actions':
             void vscode.commands.executeCommand('orcal.projectActions', message.id);
+            break;
+          case 'dropFiles':
+            void vscode.commands.executeCommand('orcal.dropToTerminal', message);
             break;
         }
       }
@@ -92,6 +105,12 @@ export class ProjectsView implements vscode.WebviewViewProvider {
   <title>Projects</title>
 </head>
 <body>
+  <div class="remote-bar">
+    <button id="connect-remote" class="connect-btn" type="button" data-action="connect" aria-pressed="false" title="Open Web Remote Connect (QR Code)">
+      <span class="connect-dot" aria-hidden="true"></span>
+      <span class="connect-label">Connect</span>
+    </button>
+  </div>
   <input id="search" type="search" placeholder="Filter projects" aria-label="Filter projects" hidden>
   <ul id="projects" aria-label="Workspace projects"></ul>
   <section id="empty" hidden>
@@ -109,10 +128,15 @@ export class ProjectsView implements vscode.WebviewViewProvider {
     <section aria-labelledby="terminals-heading">
       <header class="section-header">
         <h2 id="terminals-heading">Terminals</h2>
-        <button id="new-terminal" class="icon" type="button" aria-label="New terminal tab" title="New terminal tab">+</button>
+        <div class="section-actions">
+          <button id="drop-mode" class="mode-pill" type="button" title="Configure how files/images dropped onto terminals are handled">Drop: Img→Link</button>
+          <button id="new-agent-terminal" class="mode-pill agent-launcher" type="button" aria-label="New AI Agent terminal" title="Open AI Agent terminal (Claude, Codex, Agy)">+ Agent</button>
+          <button id="new-terminal" class="icon" type="button" aria-label="New terminal tab" title="New terminal tab">+</button>
+        </div>
       </header>
       <ul id="terminals"></ul>
       <p id="no-terminals" class="section-status" hidden>No terminals open</p>
+      <div id="terminal-drop-zone" class="drop-zone" hidden>Drop files or images to insert path into terminal</div>
     </section>
   </div>
 </body>
@@ -146,7 +170,9 @@ export class ProjectsView implements vscode.WebviewViewProvider {
     const hiddenActive = hidden.find(({ uri }) => uri.toString() === active)?.name;
     const state = {
       type: 'state', active, projects, sessions, hiddenCount: hidden.length, hiddenActive, compact: this.projects.compact,
-      activeName: this.projects.find(active)?.name, activeColor: active ? this.projects.color(active) : undefined
+      activeName: this.projects.find(active)?.name, activeColor: active ? this.projects.color(active) : undefined,
+      remoteConnected: this.isRemoteConnected(),
+      dropBehavior: this.getDropBehavior()
     };
     const snapshot = JSON.stringify(state);
     if (snapshot !== this.lastSnapshot) {

@@ -16,6 +16,43 @@ button:focus-visible, input:focus-visible {
   outline-offset: -1px;
 }
 
+.remote-bar {
+  display: flex;
+  align-items: center;
+  margin-bottom: 8px;
+}
+.connect-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 10px;
+  border: 1px solid var(--vscode-button-border, transparent);
+  border-radius: 3px;
+  background: var(--vscode-button-secondaryBackground);
+  color: var(--vscode-button-secondaryForeground);
+  font-weight: 500;
+}
+.connect-btn:hover {
+  background: var(--vscode-button-secondaryHoverBackground);
+}
+.connect-btn.active {
+  background: color-mix(in srgb, var(--vscode-terminal-ansiGreen, #16a34a) 18%, var(--vscode-button-secondaryBackground));
+  border-color: var(--vscode-terminal-ansiGreen, #16a34a);
+  color: var(--vscode-foreground);
+}
+.connect-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--vscode-descriptionForeground);
+  flex: 0 0 auto;
+}
+.connect-btn.active .connect-dot {
+  background: var(--vscode-terminal-ansiGreen, #16a34a);
+}
+
 #search {
   width: 100%;
   min-width: 0;
@@ -146,7 +183,36 @@ button:focus-visible, input:focus-visible {
   margin-top: 9px;
   padding-top: 3px;
 }
-.section-header { display: flex; align-items: center; justify-content: space-between; padding: 0 3px 0 5px; }
+.section-header { display: flex; align-items: center; justify-content: space-between; gap: 4px; padding: 0 3px 0 5px; }
+.section-actions { display: flex; align-items: center; gap: 3px; flex-shrink: 0; }
+.mode-pill {
+  padding: 1px 6px;
+  border: 1px solid var(--vscode-widget-border, rgba(128, 128, 128, 0.35));
+  border-radius: 999px;
+  background: transparent;
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.78em;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.mode-pill:hover {
+  background: var(--vscode-toolbar-hoverBackground);
+  color: var(--vscode-foreground);
+}
+.mode-pill.active {
+  border-color: var(--vscode-focusBorder);
+  background: color-mix(in srgb, var(--vscode-focusBorder) 16%, transparent);
+  color: var(--vscode-foreground);
+}
+.mode-pill.agent-launcher {
+  color: var(--vscode-foreground);
+  border-color: color-mix(in srgb, var(--vscode-terminal-ansiMagenta, var(--vscode-focusBorder)) 45%, transparent);
+  background: color-mix(in srgb, var(--vscode-terminal-ansiMagenta, var(--vscode-focusBorder)) 10%, transparent);
+  font-weight: 500;
+}
+.mode-pill.agent-launcher:hover {
+  background: color-mix(in srgb, var(--vscode-terminal-ansiMagenta, var(--vscode-focusBorder)) 22%, transparent);
+}
 .section-header h2 { margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.93em; font-weight: 600; }
 .section-header h2::before {
   display: inline-block;
@@ -175,7 +241,26 @@ button:focus-visible, input:focus-visible {
 .item[aria-current='true'] { background: var(--vscode-list-inactiveSelectionBackground); }
 .item-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+.agent-badge {
+  flex: none;
+  margin-inline-start: auto;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 0.72em;
+  font-weight: 600;
+  line-height: 1.55;
+  letter-spacing: 0.01em;
+  text-transform: lowercase;
+  border: 1px solid color-mix(in srgb, currentColor 35%, transparent);
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  color: var(--vscode-descriptionForeground);
+}
+.agent-badge.agent-claude { color: var(--vscode-orcal-projectCopper, var(--vscode-terminal-ansiYellow)); }
+.agent-badge.agent-codex { color: var(--vscode-orcal-projectMint, var(--vscode-terminal-ansiGreen)); }
+.agent-badge.agent-agy { color: var(--vscode-orcal-projectViolet, var(--vscode-terminal-ansiMagenta)); }
+.agent-badge:not(.running) { opacity: 0.75; }
 .session-status { flex: none; margin-inline-start: auto; font-size: 0.8em; color: var(--vscode-descriptionForeground); }
+.agent-badge + .session-status { margin-inline-start: 0; }
 .session-status.running { color: var(--vscode-terminal-ansiGreen); }
 .terminal-item .terminal {
   flex: 0 0 23px;
@@ -194,3 +279,24 @@ button:focus-visible, input:focus-visible {
 .terminal-item .terminal[data-color="terminal.ansiRed"] { color: var(--vscode-terminal-ansiRed); }
 .terminal-item .terminal[data-color="terminal.ansiWhite"] { color: var(--vscode-terminal-ansiWhite); }
 .terminal-item .terminal[data-color="terminal.ansiBlack"] { color: var(--vscode-terminal-ansiBlack); }
+
+.session.drop-target {
+  background: var(--vscode-list-dropBackground, var(--vscode-list-hoverBackground));
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: -1px;
+  border-radius: 3px;
+}
+.drop-zone {
+  margin-top: 6px;
+  padding: 8px 6px;
+  border: 1px dashed var(--vscode-focusBorder);
+  border-radius: 4px;
+  text-align: center;
+  font-size: 0.85em;
+  color: var(--vscode-descriptionForeground);
+  background: color-mix(in srgb, var(--vscode-focusBorder) 10%, transparent);
+}
+.drop-zone.drop-target {
+  color: var(--vscode-foreground);
+  background: color-mix(in srgb, var(--vscode-focusBorder) 20%, transparent);
+}

@@ -1,6 +1,20 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import * as vscode from 'vscode';
+import { formatPathsForShell, quotePathForShell } from './terminalPath';
+import {
+  buildAgentLaunchCommand,
+  buildAgentResumeCommand,
+  detectAgentFromCommand,
+  findDescendantAgentInProcesses,
+  getAgentDefaultTitleSuffix,
+  type AgentKind,
+  type AutoResumeMode,
+  type PersistedAgentSession,
+  type ProcessEntry
+} from './agentSessions';
 
 const projectTag = 'ORCAL_PROJECT_ID';
 const sessionTag = 'ORCAL_TERMINAL_ID';
@@ -17,6 +31,9 @@ interface TerminalRecord {
   originalName?: string;
   pid?: number;
   titlePinned?: boolean;
+  viewColumn?: number;
+  slot?: number;
+  agent?: PersistedAgentSession;
 }
 
 interface LiveTerminal {
@@ -30,12 +47,53 @@ interface TerminalSession {
   color?: string;
   active: boolean;
   status: 'open' | 'running' | 'unavailable';
+  agent?: AgentKind;
+  agentRunning?: boolean;
 }
 
-export class ProjectTerminals {
+export interface TerminalSessionDetail {
+  id: string;
+  projectId: string;
+  name: string;
+  color?: string;
+  active: boolean;
+  status: 'open' | 'running' | 'unavailable';
+  shell?: string;
+  cwd?: string;
+  shellIntegrationActive: boolean;
+  agent?: AgentKind;
+  agentRunning?: boolean;
+}
+
+export interface TerminalOpenOptions {
+  create?: boolean;
+  sessionId?: string;
+  reopen?: boolean;
+  agent?: { kind: AgentKind; resume?: boolean };
+}
+
+export interface TerminalSessionInfo {
+  sessionId: string;
+  projectKey: string;
+  projectId?: string;
+  status: 'open' | 'running';
+  shell?: string;
+  cwd?: string;
+  shellIntegrationActive: boolean;
+}
+
+export class ProjectTerminals implements vscode.Disposable {
   private records: TerminalRecord[];
   private readonly recent = new Map<string, string>();
+  private readonly projectIds = new Map<string, string>();
+  private readonly forgotten = new vscode.EventEmitter<string>();
+  readonly onDidForgetSession = this.forgotten.event;
   private readonly recovered = new WeakMap<vscode.Terminal, { record: TerminalRecord; restoreName: boolean }>();
+  private readonly revivedColumns = new WeakMap<vscode.Terminal, number>();
+  private readonly revivedTabs = new WeakMap<vscode.Tab, vscode.Terminal>();
+  private readonly revivedTabPositions = new Map<string, vscode.Terminal>();
+  private readonly pendingAgentResumes = new Set<string>();
+  private readonly agentEndTimers = new WeakMap<vscode.Terminal, ReturnType<typeof setTimeout>>();
   private readonly running = new WeakMap<vscode.Terminal, Set<vscode.TerminalShellExecution>>();
   private readonly namedAtCwd = new WeakMap<vscode.Terminal, string | undefined>();
 
@@ -43,12 +101,21 @@ export class ProjectTerminals {
     this.records = state.get<TerminalRecord[]>(stateKey, []);
   }
 
+  dispose(): void {
+    this.forgotten.dispose();
+  }
+
   list(projectId: string): TerminalSession[] {
-    return this.sessions(projectKey(projectId), this.forProject(projectId));
+    const key = projectKey(projectId);
+    this.projectIds.set(key, projectId);
+    return this.sessions(key, this.forProject(projectId));
   }
 
   snapshot(activeId?: string): { counts: Map<string, number>; sessions: TerminalSession[] } {
     const active = activeId ? projectKey(activeId) : undefined;
+    if (activeId && active) {
+      this.projectIds.set(active, activeId);
+    }
     const counts = new Map<string, number>();
     const activeTerminals: LiveTerminal[] = [];
     for (const entry of this.live()) {
@@ -57,6 +124,57 @@ export class ProjectTerminals {
       if (project === active) activeTerminals.push(entry);
     }
     return { counts, sessions: active ? this.sessions(active, activeTerminals) : [] };
+  }
+
+  sessionDetails(projectId: string): TerminalSessionDetail[] {
+    const project = projectKey(projectId);
+    this.projectIds.set(project, projectId);
+    const entries = this.forProject(projectId);
+    const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
+    const activeLabel = tab?.input instanceof vscode.TabInputTerminal ? tab.label : undefined;
+    const activeTerminal = vscode.window.activeTerminal;
+    const live: TerminalSessionDetail[] = entries.map(({ record, terminal }) => ({
+      id: record.id,
+      projectId,
+      name: terminal.name || record.name,
+      color: record.color,
+      active: activeTerminal === terminal && activeLabel === terminal.name,
+      status: this.running.get(terminal)?.size || record.agent?.wasRunning ? 'running' : 'open',
+      shell: terminal.state.shell,
+      cwd: this.formatCwd(terminal.shellIntegration?.cwd),
+      shellIntegrationActive: Boolean(terminal.shellIntegration),
+      agent: record.agent?.kind,
+      agentRunning: Boolean(record.agent?.wasRunning)
+    }));
+    const found = new Set(live.map(({ id }) => id));
+    const unavailable: TerminalSessionDetail[] = this.records
+      .filter(({ id, project: owner }) => owner === project && !found.has(id))
+      .map(({ id, name, color, agent }) => ({
+        id,
+        projectId,
+        name,
+        color,
+        active: false,
+        status: 'unavailable',
+        shellIntegrationActive: false,
+        agent: agent?.kind,
+        agentRunning: false
+      }));
+    return [...live, ...unavailable];
+  }
+
+  sessionInfo(terminal: vscode.Terminal): TerminalSessionInfo | undefined {
+    const record = this.identify(terminal);
+    if (!record) return undefined;
+    return {
+      sessionId: record.id,
+      projectKey: record.project,
+      projectId: this.resolveProjectId(record.project),
+      status: this.running.get(terminal)?.size ? 'running' : 'open',
+      shell: terminal.state.shell,
+      cwd: this.formatCwd(terminal.shellIntegration?.cwd),
+      shellIntegrationActive: Boolean(terminal.shellIntegration)
+    };
   }
 
   private sessions(project: string, entries: LiveTerminal[]): TerminalSession[] {
@@ -68,11 +186,21 @@ export class ProjectTerminals {
       name: terminal.name || record.name,
       color: record.color,
       active: activeTerminal === terminal && activeLabel === terminal.name,
-      status: this.running.get(terminal)?.size ? 'running' as const : 'open' as const
+      status: this.running.get(terminal)?.size ? 'running' as const : 'open' as const,
+      agent: record.agent?.kind,
+      agentRunning: Boolean(record.agent?.wasRunning)
     }));
     const found = new Set(live.map(({ id }) => id));
     return [...live, ...this.records.filter(({ id, project: owner }) => owner === project && !found.has(id))
-      .map(({ id, name, color }) => ({ id, name, color, active: false, status: 'unavailable' as const }))];
+      .map(({ id, name, color, agent }) => ({
+        id,
+        name,
+        color,
+        active: false,
+        status: 'unavailable' as const,
+        agent: agent?.kind,
+        agentRunning: false
+      }))];
   }
 
   commandStarted({ terminal, execution }: vscode.TerminalShellExecutionStartEvent, activeId?: string): boolean {
@@ -121,8 +249,13 @@ export class ProjectTerminals {
   async forgetUnavailable(projectId: string, sessionId: string): Promise<void> {
     if (this.forProject(projectId).some(({ record }) => record.id === sessionId)) return;
     const key = projectKey(projectId);
+    this.projectIds.set(key, projectId);
+    const before = this.records.length;
     this.records = this.records.filter(({ project, id }) => project !== key || id !== sessionId);
-    await this.state.update(stateKey, this.records);
+    if (this.records.length !== before) {
+      await this.state.update(stateKey, this.records);
+      this.forgotten.fire(sessionId);
+    }
   }
 
   async track(terminal: vscode.Terminal): Promise<boolean> {
@@ -145,9 +278,196 @@ export class ProjectTerminals {
     if (pid) record.pid = pid;
     if (!existing || (record.originalName && record.name !== terminal.name)) {
       this.recovered.set(terminal, { record, restoreName: record.name !== terminal.name });
+      if (!existing && record.agent?.wasRunning) {
+        this.pendingAgentResumes.add(record.id);
+      }
     }
     await this.saveRecords([record]);
     return true;
+  }
+
+  private isRevivedEditorCandidate(terminal: vscode.Terminal): boolean {
+    const options = terminal.creationOptions;
+    if (options.location) return false;
+    const env = 'env' in options ? options.env : undefined;
+    if (env?.[projectTag]) return false;
+    if (options.name || ('cwd' in options && options.cwd)) return false;
+    return true;
+  }
+
+  /**
+   * Recovers revived editor terminals across full VS Code quit/restart, including
+   * VS Code 1.150+ where revived terminals initially revert to their shell name
+   * (e.g. "zsh") or TUI title (e.g. "claude", "codex", "agy").
+   */
+  async recoverRevivedTerminals(): Promise<void> {
+    await Promise.all(vscode.window.terminals.map((terminal) => this.track(terminal)));
+
+    const claimedRecordIds = new Set(this.live().map(({ record }) => record.id));
+    const unmatchedRecords = this.records.filter(({ id }) => !claimedRecordIds.has(id));
+    if (!unmatchedRecords.length) return;
+
+    const unmatchedTerminals = vscode.window.terminals.filter(
+      (terminal) => !this.identify(terminal) && this.isRevivedEditorCandidate(terminal)
+    );
+    if (!unmatchedTerminals.length) return;
+
+    const claimedUniqueTitles = new Set(
+      this.live()
+        .filter(({ terminal }) => this.hasUniqueTitle(terminal))
+        .map(({ terminal }) => terminal.name)
+    );
+
+    const groups = [...vscode.window.tabGroups.all].sort((a, b) => a.viewColumn - b.viewColumn);
+    const unclaimedTabs: Array<{ group: vscode.TabGroup; tab: vscode.Tab; tabIndex: number; slot: number }> = [];
+    for (const group of groups) {
+      let slot = 0;
+      for (const [tabIndex, tab] of group.tabs.entries()) {
+        if (!(tab.input instanceof vscode.TabInputTerminal)) continue;
+        if (claimedUniqueTitles.has(tab.label)) continue;
+        unclaimedTabs.push({ group, tab, tabIndex, slot });
+        slot++;
+      }
+    }
+    if (!unclaimedTabs.length) return;
+
+    const pairCount = Math.min(unmatchedTerminals.length, unclaimedTabs.length);
+    const pairedByColumn = new Map<number, Array<{ terminal: vscode.Terminal; group: vscode.TabGroup; tab: vscode.Tab; tabIndex: number; slot: number }>>();
+    for (let i = 0; i < pairCount; i++) {
+      const info = unclaimedTabs[i];
+      const list = pairedByColumn.get(info.group.viewColumn) ?? [];
+      list.push({ terminal: unmatchedTerminals[i], ...info });
+      pairedByColumn.set(info.group.viewColumn, list);
+    }
+
+    const availableRecords = [...unmatchedRecords];
+    const takeRecord = (predicate: (r: TerminalRecord) => boolean): TerminalRecord | undefined => {
+      const candidates = availableRecords
+        .filter(predicate)
+        .sort((a, b) => (a.slot ?? Number.MAX_SAFE_INTEGER) - (b.slot ?? Number.MAX_SAFE_INTEGER));
+      const chosen = candidates[0];
+      if (!chosen) return undefined;
+      const idx = availableRecords.indexOf(chosen);
+      if (idx >= 0) availableRecords.splice(idx, 1);
+      return chosen;
+    };
+
+    const inferGroupProjectKey = (group: vscode.TabGroup): string | undefined => {
+      const counts = new Map<string, number>();
+      for (const { input } of group.tabs) {
+        if (!(input instanceof vscode.TabInputText)) continue;
+        const folder = vscode.workspace.getWorkspaceFolder(input.uri);
+        if (!folder) continue;
+        const key = projectKey(folder.uri.toString());
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+      }
+      return [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
+    };
+
+    const inferTerminalCwdProjectKey = (terminal: vscode.Terminal): string | undefined => {
+      const cwd = terminal.shellIntegration?.cwd;
+      if (!cwd) return undefined;
+      const folder = vscode.workspace.getWorkspaceFolder(cwd);
+      return folder ? projectKey(folder.uri.toString()) : undefined;
+    };
+
+    const updates: TerminalRecord[] = [];
+    const matchedPairs: Array<{
+      terminal: vscode.Terminal;
+      group: vscode.TabGroup;
+      tab: vscode.Tab;
+      tabIndex: number;
+      slot: number;
+      record: TerminalRecord;
+    }> = [];
+
+    // Pass 1: Exact saved viewColumn match
+    const remainingSlots: Array<{ terminal: vscode.Terminal; group: vscode.TabGroup; tab: vscode.Tab; tabIndex: number; slot: number }> = [];
+    for (const [col, slots] of pairedByColumn.entries()) {
+      const hasSavedCol = availableRecords.some((r) => r.viewColumn === col);
+      if (!hasSavedCol) {
+        remainingSlots.push(...slots);
+        continue;
+      }
+      for (const item of slots) {
+        const matched = takeRecord((r) => r.viewColumn === col);
+        if (matched) {
+          matchedPairs.push({ ...item, record: matched });
+        } else {
+          remainingSlots.push(item);
+        }
+      }
+    }
+
+    // Pass 2: Group text-tab owner or terminal CWD owner, then fallback order
+    for (const item of remainingSlots) {
+      const groupOwner = inferGroupProjectKey(item.group);
+      const cwdOwner = inferTerminalCwdProjectKey(item.terminal);
+      const matched =
+        (groupOwner ? takeRecord((r) => r.project === groupOwner) : undefined) ??
+        (cwdOwner ? takeRecord((r) => r.project === cwdOwner) : undefined) ??
+        takeRecord(() => true);
+      if (matched) {
+        matchedPairs.push({ ...item, record: matched });
+      }
+    }
+
+    for (const { terminal, group, tab, tabIndex, slot, record } of matchedPairs) {
+      const pid = await this.processId(terminal);
+      if (!vscode.window.terminals.includes(terminal)) continue;
+      const updated: TerminalRecord = {
+        ...record,
+        color: record.color ?? this.nextColor(record.project),
+        viewColumn: group.viewColumn,
+        slot,
+        ...(pid ? { pid } : {})
+      };
+      this.revivedColumns.set(terminal, group.viewColumn);
+      this.revivedTabs.set(tab, terminal);
+      this.revivedTabPositions.set(`${group.viewColumn}:${tabIndex}`, terminal);
+      this.recovered.set(terminal, { record: updated, restoreName: updated.name !== terminal.name });
+      if (updated.agent?.wasRunning) {
+        this.pendingAgentResumes.add(updated.id);
+      }
+      updates.push(updated);
+    }
+
+    if (updates.length) {
+      await this.saveRecords(updates);
+    }
+  }
+
+  async syncTabLayout(): Promise<void> {
+    const liveEntries = this.live();
+    if (!liveEntries.length) return;
+    const byUniqueName = new Map<string, LiveTerminal | null>();
+    for (const entry of liveEntries) {
+      const name = entry.terminal.name;
+      byUniqueName.set(name, byUniqueName.has(name) ? null : entry);
+    }
+    const updates: TerminalRecord[] = [];
+    for (const group of vscode.window.tabGroups.all) {
+      let slot = 0;
+      for (const tab of group.tabs) {
+        if (!(tab.input instanceof vscode.TabInputTerminal)) continue;
+        const mapped = this.revivedTabs.get(tab);
+        const entry = mapped
+          ? liveEntries.find(({ terminal }) => terminal === mapped)
+          : (byUniqueName.get(tab.label) ?? undefined);
+        if (entry) {
+          if (entry.record.viewColumn !== group.viewColumn || entry.record.slot !== slot) {
+            const updated: TerminalRecord = { ...entry.record, viewColumn: group.viewColumn, slot };
+            const rec = this.recovered.get(entry.terminal);
+            if (rec) rec.record = updated;
+            updates.push(updated);
+          }
+        }
+        slot++;
+      }
+    }
+    if (updates.length) {
+      await this.saveRecords(updates);
+    }
   }
 
   private restoredByTitle(terminal: vscode.Terminal): TerminalRecord | undefined {
@@ -178,17 +498,33 @@ export class ProjectTerminals {
   }
 
   async refreshRestoredTitles(focusGroup: (group: vscode.TabGroup) => Promise<void>): Promise<boolean> {
-    const originalGroup = vscode.window.tabGroups.activeTabGroup;
-    const groups = [...vscode.window.tabGroups.all.filter((group) => group !== originalGroup), originalGroup];
-    const terminals = this.live().filter(({ terminal }) => this.recovered.has(terminal) && this.hasUniqueTitle(terminal));
+    const originalColumn = vscode.window.tabGroups.activeTabGroup.viewColumn;
+    const allGroups = [...vscode.window.tabGroups.all];
+    const groups = [
+      ...allGroups.filter((group) => group.viewColumn !== originalColumn),
+      ...allGroups.filter((group) => group.viewColumn === originalColumn)
+    ];
+    const terminals = this.live().filter(({ terminal }) => this.recovered.has(terminal));
     let usedBackgroundGroup = false;
     for (const group of groups) {
-      const sessions = terminals.filter(({ terminal }) => this.editorGroup(terminal) === group);
+      const col = group.viewColumn;
+      const sessions = terminals.filter(({ terminal }) => this.editorGroup(terminal)?.viewColumn === col);
       if (!sessions.length) continue;
       const active = group.activeTab;
+      const activeInput = active?.input;
+      const activePreview = active?.isPreview;
+      const activeIndex = active ? group.tabs.indexOf(active) : -1;
+      const previousTerminal = active
+        ? (this.revivedTabs.get(active) ??
+          (activeIndex >= 0 ? this.revivedTabPositions.get(`${col}:${activeIndex}`) : undefined) ??
+          (activeInput instanceof vscode.TabInputTerminal
+            ? vscode.window.terminals.find((terminal) => terminal.name === active.label && this.hasUniqueTitle(terminal))
+            : undefined))
+        : undefined;
+
       for (const { record, terminal } of sessions) {
         if (this.namedAtCwd.has(terminal) || !vscode.window.terminals.includes(terminal)) continue;
-        usedBackgroundGroup ||= group !== originalGroup;
+        usedBackgroundGroup ||= col !== originalColumn;
         terminal.show(true);
         if (!await this.waitFor(terminal, () => vscode.window.activeTerminal === terminal, 'activate the restored session')) continue;
         await this.waitForInitialCwd(terminal);
@@ -196,24 +532,26 @@ export class ProjectTerminals {
           await this.markTitlePinned(terminal, record);
         }
       }
-      const index = active ? group.tabs.indexOf(active) : -1;
-      if (!active || index < 0 || group.activeTab === active) continue;
-      const previousTerminal = active.input instanceof vscode.TabInputTerminal
-        ? vscode.window.terminals.find((terminal) => terminal.name === active.label && this.hasUniqueTitle(terminal))
-        : undefined;
-      if (previousTerminal) {
-        previousTerminal.show(true);
-      } else if (active.input instanceof vscode.TabInputText) {
+
+      const currentGroup = vscode.window.tabGroups.all.find((g) => g.viewColumn === col);
+      if (!currentGroup || activeIndex < 0) continue;
+      if (previousTerminal && vscode.window.terminals.includes(previousTerminal)) {
+        if (currentGroup.activeTab?.label !== previousTerminal.name || (col === originalColumn && vscode.window.activeTerminal !== previousTerminal)) {
+          previousTerminal.show(col !== originalColumn);
+        }
+      } else if (activeInput instanceof vscode.TabInputText) {
         // Restore the background group's file without activating the group,
         // which would make VS Code reveal the other groups.
-        await vscode.commands.executeCommand('vscode.open', active.input.uri, {
-          viewColumn: group.viewColumn, preserveFocus: true, preview: active.isPreview
+        await vscode.commands.executeCommand('vscode.open', activeInput.uri, {
+          viewColumn: col, preserveFocus: true, preview: activePreview
         });
-      } else {
-        await focusGroup(group);
-        await vscode.commands.executeCommand('workbench.action.openEditorAtIndex', index);
+      } else if (currentGroup.tabs[activeIndex] && currentGroup.activeTab !== currentGroup.tabs[activeIndex]) {
+        await focusGroup(currentGroup);
+        await vscode.commands.executeCommand('workbench.action.openEditorAtIndex', activeIndex);
       }
     }
+    this.revivedTabPositions.clear();
+    await this.syncTabLayout();
     return usedBackgroundGroup;
   }
 
@@ -224,8 +562,12 @@ export class ProjectTerminals {
       reason === vscode.TerminalExitReason.Unknown) {
       return;
     }
+    const before = this.records.length;
     this.records = this.records.filter(({ id }) => id !== record.id);
-    await this.state.update(stateKey, this.records);
+    if (this.records.length !== before) {
+      await this.state.update(stateKey, this.records);
+      this.forgotten.fire(record.id);
+    }
   }
 
   tabProjects(): (tab: vscode.Tab) => string | undefined {
@@ -235,7 +577,9 @@ export class ProjectTerminals {
     }
     return (tab) => {
       if (!(tab.input instanceof vscode.TabInputTerminal)) return;
-      const terminal = terminals.get(tab.label);
+      const byName = terminals.get(tab.label);
+      const posKey = `${tab.group.viewColumn}:${tab.group.tabs.indexOf(tab)}`;
+      const terminal = byName ?? this.revivedTabs.get(tab) ?? this.revivedTabPositions.get(posKey);
       const record = terminal && this.identify(terminal);
       if (terminal && record && !this.isStandalone({ terminal, record }, tab.group)) return record.project;
     };
@@ -299,20 +643,23 @@ export class ProjectTerminals {
   async open(
     folder: vscode.WorkspaceFolder,
     group: vscode.TabGroup,
-    options: { create?: boolean; sessionId?: string; reopen?: boolean } = {}
+    options: TerminalOpenOptions = {}
   ): Promise<void> {
     if (!vscode.workspace.isTrusted) {
       void vscode.window.showWarningMessage('Trust this workspace before opening a project terminal.');
       return;
     }
-    if (!options.create) {
+    if (!options.create && !options.agent) {
       if (this.focus(folder.uri.toString(), options.sessionId)) return;
       const matching = this.forProject(folder.uri.toString()).some(({ record }) => !options.sessionId || record.id === options.sessionId);
       if (matching) throw new Error('The terminal has a duplicate title. Rename one of the matching tabs in VS Code first.');
     }
 
     const project = projectKey(folder.uri.toString());
-    const saved = options.sessionId && this.records.find(({ id, project: owner }) => id === options.sessionId && owner === project);
+    this.projectIds.set(project, folder.uri.toString());
+    const saved = options.sessionId
+      ? this.records.find(({ id, project: owner }) => id === options.sessionId && owner === project)
+      : undefined;
     if (options.sessionId && (!options.reopen || !saved)) throw new Error('This terminal is no longer available.');
 
     const stat = await vscode.workspace.fs.stat(folder.uri);
@@ -320,29 +667,57 @@ export class ProjectTerminals {
       throw new Error('The project folder is no longer in this workspace.');
     }
 
-    const prefix = `${folder.name} · Orcal`;
+    const titleSuffix = options.agent ? getAgentDefaultTitleSuffix(options.agent.kind) : 'Orcal';
+    const prefix = `${folder.name} · ${titleSuffix}`;
     const usedNames = new Set([...this.records.flatMap(({ name, originalName }) => [name, originalName]),
       ...vscode.window.terminals.map(({ name }) => name)]);
     let number = 1;
-    while (usedNames.has(`${prefix} ${number}`)) {
+    const candidateName = () => (options.agent && number === 1 && !usedNames.has(prefix) ? prefix : `${prefix} ${number}`);
+    while (usedNames.has(candidateName())) {
       number++;
     }
     if (saved && vscode.window.terminals.some(({ name }) => name === saved.name)) {
       throw new Error('Another terminal already uses that name.');
     }
     const color = saved ? saved.color ?? this.nextColor(project) : this.nextColor(project);
-    const record = saved || { id: randomUUID(), project, name: `${prefix} ${number}`, color };
+    const initialAgent: PersistedAgentSession | undefined = options.agent
+      ? {
+          kind: options.agent.kind,
+          command: buildAgentLaunchCommand(options.agent.kind, Boolean(options.agent.resume)),
+          wasRunning: true,
+          updatedAt: new Date().toISOString()
+        }
+      : saved?.agent;
+    const record: TerminalRecord = saved
+      ? { ...saved, color, viewColumn: group.viewColumn, ...(initialAgent ? { agent: initialAgent } : {}) }
+      : {
+          id: randomUUID(),
+          project,
+          name: candidateName(),
+          color,
+          viewColumn: group.viewColumn,
+          ...(initialAgent ? { agent: initialAgent } : {})
+        };
     await this.saveRecords([record]);
     if (!vscode.window.tabGroups.all.includes(group)) {
       if (!saved) await this.forgetUnavailable(folder.uri.toString(), record.id);
       throw new Error('The project editor group was closed. Try opening the terminal again.');
     }
+
+    const tmuxBin = this.resolveTmuxForNewSession();
+    const shortId = record.id.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 20) || 'session';
     const terminal = vscode.window.createTerminal({
       name: record.name,
       cwd: folder.uri,
       env: { [projectTag]: project, [sessionTag]: record.id },
       color: new vscode.ThemeColor(color),
-      location: { viewColumn: group.viewColumn }
+      location: { viewColumn: group.viewColumn },
+      ...(tmuxBin
+        ? {
+            shellPath: tmuxBin,
+            shellArgs: ['new-session', '-A', '-s', `orcal-${shortId}`, '-c', folder.uri.fsPath]
+          }
+        : {})
     });
     this.rememberFocus(terminal);
     if (!await this.waitFor(terminal, () => this.editorGroup(terminal) === group, 'open the editor tab')) return;
@@ -350,6 +725,230 @@ export class ProjectTerminals {
     await this.track(terminal);
     await this.waitForInitialCwd(terminal);
     await this.refreshTitle(terminal);
+    await this.syncTabLayout();
+
+    if (options.agent) {
+      const cmd = buildAgentLaunchCommand(options.agent.kind, Boolean(options.agent.resume));
+      terminal.sendText(cmd, true);
+    } else if (options.reopen && saved?.agent?.wasRunning && this.readAutoResumeMode() === 'auto') {
+      const resumeCmd = buildAgentResumeCommand(saved.agent, terminal.state.shell);
+      terminal.sendText(resumeCmd, true);
+    }
+  }
+
+  private readAutoResumeMode(): AutoResumeMode {
+    const raw = vscode.workspace.getConfiguration('orcal.terminal').get<string>('autoResumeAgents', 'auto');
+    if (raw === 'prompt' || raw === 'off') return raw;
+    return 'auto';
+  }
+
+  private resolveTmuxForNewSession(): string | undefined {
+    const enabled = vscode.workspace.getConfiguration('orcal.terminal').get<boolean>('useTmuxPersistence', false) === true;
+    if (!enabled || process.platform === 'win32') return undefined;
+    const candidates = [
+      ...(process.env.PATH ?? '').split(path.delimiter).filter(Boolean).map((dir) => path.join(dir, 'tmux')),
+      '/opt/homebrew/bin/tmux',
+      '/usr/local/bin/tmux',
+      '/usr/bin/tmux'
+    ];
+    return candidates.find((candidate) => {
+      try {
+        return fs.existsSync(candidate);
+      } catch {
+        return false;
+      }
+    });
+  }
+
+  noteCommandStarted(terminal: vscode.Terminal, commandLine: string): boolean {
+    const pendingTimer = this.agentEndTimers.get(terminal);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      this.agentEndTimers.delete(terminal);
+    }
+    const record = this.identify(terminal);
+    if (!record) return false;
+    const detected = detectAgentFromCommand(commandLine);
+    if (!detected) return false;
+    const prevAgent = record.agent;
+    const nextAgent: PersistedAgentSession = {
+      kind: detected.kind,
+      command: detected.command,
+      sessionId: detected.sessionId ?? (prevAgent?.kind === detected.kind ? prevAgent.sessionId : undefined),
+      wasRunning: true,
+      updatedAt: new Date().toISOString()
+    };
+    const updated: TerminalRecord = { ...record, agent: nextAgent };
+    const rec = this.recovered.get(terminal);
+    if (rec) rec.record = updated;
+    void this.saveRecords([updated]);
+    return true;
+  }
+
+  noteCommandEnded(terminal: vscode.Terminal): void {
+    if (this.running.get(terminal)?.size) return;
+    const record = this.identify(terminal);
+    if (!record?.agent?.wasRunning) return;
+
+    const prevTimer = this.agentEndTimers.get(terminal);
+    if (prevTimer) clearTimeout(prevTimer);
+
+    // Delay clearing wasRunning so SIGHUP during VS Code shutdown (Cmd+Q)
+    // does not wipe the running flag before the window closes.
+    const timer = setTimeout(() => {
+      this.agentEndTimers.delete(terminal);
+      if (!vscode.window.terminals.includes(terminal) || terminal.exitStatus !== undefined) {
+        return;
+      }
+      if (this.running.get(terminal)?.size) {
+        return;
+      }
+      const latest = this.identify(terminal);
+      if (!latest?.agent?.wasRunning) return;
+      const updated: TerminalRecord = {
+        ...latest,
+        agent: { ...latest.agent, wasRunning: false, updatedAt: new Date().toISOString() }
+      };
+      const rec = this.recovered.get(terminal);
+      if (rec) rec.record = updated;
+      void this.saveRecords([updated]);
+    }, 600);
+    timer.unref?.();
+    this.agentEndTimers.set(terminal, timer);
+  }
+
+  async syncAgentsFromProcesses(processes: readonly ProcessEntry[]): Promise<boolean> {
+    if (!processes.length) return false;
+    const updates: TerminalRecord[] = [];
+    const now = Date.now();
+
+    for (const { record, terminal } of this.live()) {
+      const pid = record.pid ?? await this.processId(terminal);
+      if (!pid || !vscode.window.terminals.includes(terminal) || terminal.exitStatus !== undefined) continue;
+      const detected = findDescendantAgentInProcesses(pid, processes);
+      if (detected) {
+        const prev = record.agent;
+        const nextSessionId = detected.sessionId ?? (prev?.kind === detected.kind ? prev.sessionId : undefined);
+        if (!prev?.wasRunning || prev.kind !== detected.kind || prev.sessionId !== nextSessionId || record.pid !== pid) {
+          const updated: TerminalRecord = {
+            ...record,
+            pid,
+            agent: {
+              kind: detected.kind,
+              command: detected.command,
+              sessionId: nextSessionId,
+              wasRunning: true,
+              updatedAt: new Date(now).toISOString()
+            }
+          };
+          const rec = this.recovered.get(terminal);
+          if (rec) rec.record = updated;
+          updates.push(updated);
+        }
+      } else if (
+        record.agent?.wasRunning &&
+        !this.running.get(terminal)?.size &&
+        now - Date.parse(record.agent.updatedAt || '') > 3500
+      ) {
+        const updated: TerminalRecord = {
+          ...record,
+          pid,
+          agent: { ...record.agent, wasRunning: false, updatedAt: new Date(now).toISOString() }
+        };
+        const rec = this.recovered.get(terminal);
+        if (rec) rec.record = updated;
+        updates.push(updated);
+      }
+    }
+
+    if (!updates.length) return false;
+    await this.saveRecords(updates);
+    return true;
+  }
+
+  savedAgentForSession(projectId: string, sessionId: string): PersistedAgentSession | undefined {
+    const owner = projectKey(projectId);
+    return this.records.find(({ id, project }) => id === sessionId && project === owner)?.agent;
+  }
+
+  async resumeSessionAgent(projectId: string, sessionId: string, kindOverride?: AgentKind): Promise<boolean> {
+    const entry = this.forProject(projectId).find(({ record }) => record.id === sessionId);
+    if (!entry) return false;
+    const { record, terminal } = entry;
+    const kind = kindOverride ?? record.agent?.kind;
+    if (!kind) return false;
+    const sessionIdToUse = record.agent?.kind === kind ? record.agent.sessionId : undefined;
+    const cmd = this.buildScopedResumeCommand(record, terminal, { kind, sessionId: sessionIdToUse });
+    const updated: TerminalRecord = {
+      ...record,
+      agent: {
+        kind,
+        command: cmd,
+        sessionId: sessionIdToUse,
+        wasRunning: true,
+        updatedAt: new Date().toISOString()
+      }
+    };
+    const rec = this.recovered.get(terminal);
+    if (rec) rec.record = updated;
+    await this.saveRecords([updated]);
+    this.rememberFocus(terminal);
+    terminal.show(false);
+    terminal.sendText(cmd, true);
+    return true;
+  }
+
+  async resumePendingAgents(mode: AutoResumeMode = this.readAutoResumeMode()): Promise<number> {
+    if (!this.pendingAgentResumes.size) return 0;
+    const pendingIds = new Set(this.pendingAgentResumes);
+    this.pendingAgentResumes.clear();
+
+    const targets = this.live().filter(
+      ({ record }) => pendingIds.has(record.id) && Boolean(record.agent?.wasRunning)
+    );
+    if (!targets.length || mode === 'off') return 0;
+
+    if (mode === 'prompt') {
+      const summary = targets.map(({ record }) => `${record.name} (${record.agent!.kind})`).join(', ');
+      const choice = await vscode.window.showInformationMessage(
+        `Resume ${targets.length} AI agent session(s) from your previous VS Code session? ${summary}`,
+        'Resume',
+        'Skip'
+      );
+      if (choice !== 'Resume') {
+        return 0;
+      }
+    }
+
+    for (const { record, terminal } of targets) {
+      if (!vscode.window.terminals.includes(terminal) || !record.agent) continue;
+      const cmd = this.buildScopedResumeCommand(record, terminal, record.agent);
+      terminal.sendText(cmd, true);
+    }
+    return targets.length;
+  }
+
+  private buildScopedResumeCommand(
+    record: TerminalRecord,
+    terminal: vscode.Terminal,
+    agent: Pick<PersistedAgentSession, 'kind' | 'sessionId'>
+  ): string {
+    const resumeCmd = buildAgentResumeCommand(agent, terminal.state.shell);
+    const projectId = this.resolveProjectId(record.project);
+    const folder = projectId
+      ? (vscode.workspace.workspaceFolders ?? []).find(({ uri }) => uri.toString() === projectId)
+      : undefined;
+    if (!folder || folder.uri.scheme !== 'file') {
+      return resumeCmd;
+    }
+    const currentCwd = terminal.shellIntegration?.cwd?.scheme === 'file'
+      ? terminal.shellIntegration.cwd.fsPath
+      : undefined;
+    if (currentCwd && path.resolve(currentCwd) === path.resolve(folder.uri.fsPath)) {
+      return resumeCmd;
+    }
+    const quotedDir = quotePathForShell(folder.uri.fsPath, terminal.state.shell);
+    return `cd ${quotedDir} && ${resumeCmd}`;
   }
 
   private async waitForInitialCwd(terminal: vscode.Terminal): Promise<void> {
@@ -397,6 +996,45 @@ export class ProjectTerminals {
     }
     this.rememberFocus(session.terminal);
     session.terminal.show();
+    return true;
+  }
+
+  terminalForTab(tab: vscode.Tab | undefined): vscode.Terminal | undefined {
+    if (!tab || !(tab.input instanceof vscode.TabInputTerminal)) return undefined;
+    const active = vscode.window.activeTerminal;
+    if (active && active.name === tab.label && this.identify(active)) {
+      return active;
+    }
+    const matches = this.live().filter(({ terminal }) => terminal.name === tab.label);
+    return matches.length === 1 ? matches[0].terminal : undefined;
+  }
+
+  findLive(projectId: string, sessionId?: string): vscode.Terminal | undefined {
+    const sessions = this.forProject(projectId);
+    if (!sessions.length) return undefined;
+    if (sessionId) {
+      return sessions.find(({ record }) => record.id === sessionId)?.terminal;
+    }
+    const active = vscode.window.activeTerminal;
+    if (active && sessions.some(({ terminal }) => terminal === active)) {
+      return active;
+    }
+    const preferred = this.recent.get(projectKey(projectId));
+    return sessions.find(({ record }) => record.id === preferred)?.terminal ?? sessions.at(-1)?.terminal;
+  }
+
+  sendPaths(
+    terminal: vscode.Terminal,
+    filePaths: readonly string[],
+    options: { focus?: boolean } = {}
+  ): boolean {
+    const formatted = formatPathsForShell(filePaths, terminal.state.shell);
+    if (!formatted) return false;
+    this.rememberFocus(terminal);
+    if (options.focus !== false) {
+      terminal.show(false);
+    }
+    terminal.sendText(`${formatted} `, false);
     return true;
   }
 
@@ -492,9 +1130,17 @@ export class ProjectTerminals {
   }
 
   private editorGroup(terminal: vscode.Terminal): vscode.TabGroup | undefined {
-    return vscode.window.tabGroups.all.find(({ tabs }) => tabs.some(({ input, label }) =>
-      input instanceof vscode.TabInputTerminal && label === terminal.name
-    ));
+    if (this.hasUniqueTitle(terminal)) {
+      const byTitle = vscode.window.tabGroups.all.find(({ tabs }) => tabs.some(({ input, label }) =>
+        input instanceof vscode.TabInputTerminal && label === terminal.name
+      ));
+      if (byTitle) return byTitle;
+    }
+    const col = this.revivedColumns.get(terminal);
+    if (col !== undefined) {
+      return vscode.window.tabGroups.all.find((group) => group.viewColumn === col);
+    }
+    return undefined;
   }
 
   private hasUniqueTitle(terminal: vscode.Terminal): boolean {
@@ -514,6 +1160,25 @@ export class ProjectTerminals {
       const next = usage.get(candidate)!;
       return next.project < first.project || (next.project === first.project && next.workspace < first.workspace) ? candidate : least;
     });
+  }
+
+  private formatCwd(cwdUri: vscode.Uri | undefined): string | undefined {
+    if (!cwdUri) return undefined;
+    return cwdUri.scheme === 'file' ? cwdUri.fsPath : cwdUri.toString();
+  }
+
+  private resolveProjectId(key: string): string | undefined {
+    const cached = this.projectIds.get(key);
+    if (cached) return cached;
+    const folder = (vscode.workspace.workspaceFolders ?? []).find(
+      ({ uri }) => uri.scheme === 'file' && projectKey(uri.toString()) === key
+    );
+    if (folder) {
+      const id = folder.uri.toString();
+      this.projectIds.set(key, id);
+      return id;
+    }
+    return undefined;
   }
 
   private forProject(projectId: string): LiveTerminal[] {
@@ -555,8 +1220,19 @@ export class ProjectTerminals {
     let changed = false;
     for (const record of records) {
       const previous = known.get(record.id);
-      if (!previous || (record.pid && record.pid !== previous.pid) || previous.name !== record.name ||
-        previous.originalName !== record.originalName || previous.color !== record.color || previous.titlePinned !== record.titlePinned) {
+      const prevAgentJson = previous?.agent ? JSON.stringify(previous.agent) : '';
+      const nextAgentJson = record.agent ? JSON.stringify(record.agent) : '';
+      if (
+        !previous ||
+        (record.pid && record.pid !== previous.pid) ||
+        previous.name !== record.name ||
+        previous.originalName !== record.originalName ||
+        previous.color !== record.color ||
+        previous.titlePinned !== record.titlePinned ||
+        previous.viewColumn !== record.viewColumn ||
+        previous.slot !== record.slot ||
+        prevAgentJson !== nextAgentJson
+      ) {
         known.set(record.id, { ...previous, ...record });
         changed = true;
       }

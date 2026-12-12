@@ -1,9 +1,14 @@
 const assert = require('node:assert/strict');
+const { execFileSync, spawn } = require('node:child_process');
 const fs = require('node:fs/promises');
+const fsSync = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const vscode = require('vscode');
 const { name, publisher } = require('../package.json');
+const { decodeQrSvg } = require('./remote.unit.cjs');
 const extensionId = `${publisher}.${name}`;
 
 async function eventually(check, message) {
@@ -26,11 +31,15 @@ async function readIfPresent(file) {
   });
 }
 
-async function debugTargets() {
+async function debugEndpoint(pathname) {
   const portPath = path.join(process.env.ORCAL_TEST_ROOT, 'user-data', 'DevToolsActivePort');
   const [port] = (await fs.readFile(portPath, 'utf8')).split('\n');
-  const response = await fetch(`http://127.0.0.1:${port}/json/list`);
+  const response = await fetch(`http://127.0.0.1:${port}${pathname}`);
   return response.json();
+}
+
+async function debugTargets() {
+  return debugEndpoint('/json/list');
 }
 
 async function debugCommand(target, method, params) {
@@ -627,16 +636,587 @@ async function smokeTest() {
   console.log('Orcal smoke test passed: keyboard navigation, file actions, stable terminal groups, and project management.');
 }
 
-async function run() {
+function findChromiumExecutable() {
+  const candidates = [
+    process.env.CHROME_PATH,
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/Applications/Chromium.app/Contents/MacOS/Chromium'
+  ].filter(Boolean);
+  for (const candidate of candidates) {
+    if (fsSync.existsSync(candidate)) return candidate;
+  }
+  for (const cmd of ['google-chrome', 'chromium', 'chromium-browser']) {
+    try {
+      const resolved = execFileSync('which', [cmd], { encoding: 'utf8' }).trim();
+      if (resolved) return resolved;
+    } catch {
+      // Not installed
+    }
+  }
+  return undefined;
+}
+
+async function launchMobileCdpSession(url) {
+  const executable = findChromiumExecutable();
+  assert.ok(executable, 'Chromium/Chrome executable required for mobile viewport CDP test');
+  const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orcal-mobile-cdp-'));
+  const proc = spawn(executable, [
+    '--headless=new',
+    '--remote-debugging-port=0',
+    `--user-data-dir=${userDataDir}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-gpu',
+    url
+  ], { stdio: ['ignore', 'ignore', 'pipe'] });
+
+  const wsUrl = await new Promise((resolve, reject) => {
+    let stderr = '';
+    const timer = setTimeout(() => reject(new Error(`Headless Chrome CDP timed out: ${stderr}`)), 8000);
+    proc.stderr.on('data', (chunk) => {
+      stderr += chunk.toString('utf8');
+      const match = stderr.match(/ws:\/\/127\.0\.0\.1:(\d+)\/devtools\/browser\/[^\s]+/);
+      if (match) {
+        clearTimeout(timer);
+        resolve(match[0]);
+      }
+    });
+    proc.once('exit', (code) => {
+      clearTimeout(timer);
+      reject(new Error(`Headless Chrome exited early (${code}): ${stderr}`));
+    });
+  });
+
+  const cdpPort = new URL(wsUrl).port;
+  const pageTarget = await eventually(async () => {
+    const targets = await fetch(`http://127.0.0.1:${cdpPort}/json/list`).then((r) => r.json());
+    return targets.find((t) => t.type === 'page' && t.url.startsWith('http://127.0.0.1:'));
+  }, 'Mobile browser page target loaded');
+
+  return {
+    target: pageTarget,
+    close: async () => {
+      proc.kill('SIGKILL');
+      await new Promise((resolve) => proc.once('exit', resolve));
+      await fs.rm(userDataDir, { recursive: true, force: true, maxRetries: 3 });
+    }
+  };
+}
+
+function connectSseStream(url) {
+  return new Promise((resolve, reject) => {
+    const req = http.get(url, (res) => {
+      const events = [];
+      let buf = '';
+      let evName = 'message';
+      let dataLines = [];
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        buf += chunk;
+        let nl;
+        while ((nl = buf.indexOf('\n')) !== -1) {
+          const line = buf.slice(0, nl).replace(/\r$/, '');
+          buf = buf.slice(nl + 1);
+          if (line === '') {
+            if (dataLines.length) {
+              events.push({ event: evName, data: dataLines.join('\n') });
+              evName = 'message';
+              dataLines = [];
+            }
+          } else if (line.startsWith('event:')) {
+            evName = line.slice(6).trim();
+          } else if (line.startsWith('data:')) {
+            dataLines.push(line.slice(5).trimStart());
+          }
+        }
+      });
+      resolve({
+        statusCode: res.statusCode,
+        events,
+        waitForEvent: (pred) => eventually(() => events.find(pred), 'Expected SSE event'),
+        close: () => { req.destroy(); res.destroy(); }
+      });
+    });
+    req.on('error', reject);
+  });
+}
+
+const evalWebview = async (target, script) => {
+  const result = await debugCommand(target, 'Runtime.evaluate', {
+    expression: `(() => { const view = document.querySelector('#active-frame')?.contentDocument ?? document; ${script} })()`,
+    returnByValue: true
+  });
+  if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description);
+  return result.result.value;
+};
+
+const findWebviewWithSelector = async (selector) => {
+  const targets = (await debugTargets()).filter(({ url }) => url.startsWith('vscode-webview:') && url.includes(`extensionId=${extensionId}`));
+  for (const target of targets) {
+    try {
+      if (await evalWebview(target, `return Boolean(view.querySelector(${JSON.stringify(selector)}));`)) {
+        return target;
+      }
+    } catch {
+      // Ignore transient webview frame swaps
+    }
+  }
+  return undefined;
+};
+
+async function remoteConnectTest() {
+  const [front, backend] = vscode.workspace.workspaceFolders;
+  const frontId = front.uri.toString();
+  const backendId = backend.uri.toString();
+
+  const commands = await vscode.commands.getCommands(true);
+  assert.ok(commands.includes('orcal.connectRemote'), 'orcal.connectRemote command is registered');
+  assert.ok(commands.includes('orcal.disconnectRemote'), 'orcal.disconnectRemote command is registered');
+
+  await vscode.commands.executeCommand('orcal.projects.focus');
+  const main = (await debugTargets()).find(({ type, url }) => type === 'page' && url.endsWith('/workbench.html'));
+  const workbench = async (expression) => (await debugCommand(main, 'Runtime.evaluate', { expression, returnByValue: true })).result.value;
+  const visibleGroupCount = () => workbench(`[...document.querySelectorAll('.editor-group-container')]
+    .filter((group) => group.getBoundingClientRect().width > 0 && group.getBoundingClientRect().height > 0).length`);
+
+  const sidebar = await eventually(() => findWebviewWithSelector('#projects'), 'Sidebar webview available');
+  assert.equal(await evalWebview(sidebar, "return view.querySelector('#connect-remote')?.textContent.trim();"), 'Connect');
+
+  // Create terminals for active & background projects before connecting to verify early tracker attachment
+  const owned = (folder) => vscode.window.terminals.filter(({ creationOptions }) =>
+    creationOptions.env?.ORCAL_PROJECT_ID && creationOptions.cwd?.toString() === folder.uri.toString()
+  );
+  await vscode.commands.executeCommand('orcal.newTerminal', frontId);
+  const frontTerm = await eventually(() => owned(front)[0], 'Created frontend terminal for remote test');
+  await vscode.commands.executeCommand('orcal.newTerminal', backendId);
+  const backTerm = await eventually(() => owned(backend)[0], 'Created backend terminal for remote test');
+  await vscode.commands.executeCommand('orcal.switchProject', frontId);
+  await vscode.commands.executeCommand('orcal.openFileInOrcalTab', vscode.Uri.joinPath(front.uri, 'project.txt'));
+  frontTerm.show(false);
+  await eventually(() => vscode.window.activeTerminal === frontTerm, 'Focused frontend terminal alongside file tab');
+  // Simulate VS Code auto-locking the terminal editor group (🔒)
+  await vscode.commands.executeCommand('workbench.action.lockEditorGroup');
+  const groupCountBeforeConnect = vscode.window.tabGroups.all.length;
+  const frontGroupColumn = vscode.window.tabGroups.activeTabGroup.viewColumn;
+
+  const remoteConfig = vscode.workspace.getConfiguration('orcal.remoteConnect');
+  const prevPublicUrl = remoteConfig.inspect('publicUrl')?.globalValue;
+  let mobileSession;
+  let sseClient;
+
+  try {
+    // 1. Trigger Connect via sidebar button while group is locked (🔒) with terminal + file tabs -> MUST NOT split!
+    await eventually(() => evalWebview(sidebar, `
+      const btn = view.querySelector('#connect-remote');
+      if (!btn) return false;
+      btn.click();
+      return true;
+    `), 'Clicked sidebar #connect-remote');
+
+    const connectPanel = await eventually(() => findWebviewWithSelector('#qr-frame svg'), 'Connect panel rendered QR SVG');
+    assert.equal(vscode.window.tabGroups.all.length, groupCountBeforeConnect,
+      'Connect panel did not create a split editor group even when the terminal group was locked');
+    assert.equal(vscode.window.tabGroups.activeTabGroup.viewColumn, frontGroupColumn,
+      'Connect panel opened as a tab inside the active project group');
+    assert.equal(await visibleGroupCount(), 1, 'Connect panel keeps single maximized editor group without splitting');
+    await eventually(async () =>
+      (await evalWebview(sidebar, "return view.querySelector('#connect-remote')?.classList.contains('active');")) === true,
+    'Sidebar #connect-remote reflects active session');
+
+    // Re-invoking command reveals existing panel without extra groups
+    const sessionInfo = await vscode.commands.executeCommand('orcal.connectRemote');
+    assert.equal(sessionInfo.running, true);
+    assert.equal(await visibleGroupCount(), 1, 'Re-invoking orcal.connectRemote preserves single editor group');
+
+    // 2. Extract URL + SVG from Connect panel DOM and decode independently via ISO/IEC 18004 decoder
+    const lanUrl = await evalWebview(connectPanel, "return view.querySelector('#url-input')?.value;");
+    const lanQrSvg = await evalWebview(connectPanel, "return view.querySelector('#qr-frame svg')?.outerHTML;");
+    assert.ok(lanUrl && lanQrSvg, 'Connect panel displays URL and QR SVG');
+    assert.equal(decodeQrSvg(lanQrSvg).payload, lanUrl, 'Independent ISO/IEC 18004 decoder decoded LAN QR SVG to exact URL');
+
+    const parsedLan = new URL(lanUrl);
+    const port = parsedLan.port;
+    const token = parsedLan.searchParams.get('token');
+    assert.ok(port && token, 'LAN URL includes bound port and session token');
+    const localBase = `http://127.0.0.1:${port}`;
+    const localUrl = `${localBase}/?token=${encodeURIComponent(token)}`;
+
+    // 3. HTTP Auth & Read-Only Enforcement
+    for (const [method, endpoint, headers] of [
+      ['GET', '/', {}],
+      ['GET', '/?token=bad-token', {}],
+      ['GET', '/api/state', {}],
+      ['GET', '/api/state', { Authorization: 'Bearer bad-token' }],
+      ['GET', '/api/stream', {}]
+    ]) {
+      const res = await fetch(`${localBase}${endpoint}`, { method, headers });
+      assert.equal(res.status, 401, `Expected 401 for ${method} ${endpoint}`);
+    }
+    for (const method of ['POST', 'PUT', 'DELETE']) {
+      const res = await fetch(`${localBase}/api/terminal/input?token=${encodeURIComponent(token)}`, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ input: 'echo pwned\n' })
+      });
+      assert.equal(res.status, 405, `Expected 405 for authenticated ${method}`);
+    }
+
+    // 4. Project grouping & live SSE streaming (active + background projects)
+    sseClient = await connectSseStream(`${localBase}/api/stream?token=${encodeURIComponent(token)}`);
+    assert.equal(sseClient.statusCode, 200);
+    const snapEv = await sseClient.waitForEvent((e) => e.event === 'snapshot');
+    const initialSnap = JSON.parse(snapEv.data);
+    assert.equal(initialSnap.readOnly, true);
+    const apiFront = initialSnap.projects.find((p) => p.id === frontId);
+    const apiBack = initialSnap.projects.find((p) => p.id === backendId);
+    assert.ok(apiFront && apiBack, 'Remote snapshot includes all workspace projects by canonical URI');
+    assert.ok(apiFront.terminals.some((t) => t.id === frontTerm.creationOptions.env.ORCAL_TERMINAL_ID),
+      'Frontend terminal grouped under frontend project');
+    assert.ok(apiBack.terminals.some((t) => t.id === backTerm.creationOptions.env.ORCAL_TERMINAL_ID),
+      'Background terminal grouped under backend project');
+
+    const backHasShellInt = await eventually(() => Boolean(backTerm.shellIntegration), 'Shell integration attached on background terminal')
+      .then(() => true)
+      .catch(() => false);
+    if (backHasShellInt) {
+      const marker = 'ORCAL_REMOTE_BG_STREAM_OK';
+      const cmd = process.platform === 'win32' ? `Write-Output ${marker}` : `echo ${marker}`;
+      backTerm.shellIntegration.executeCommand(cmd);
+      const outEv = await sseClient.waitForEvent((e) =>
+        e.event === 'terminal-output' && JSON.parse(e.data).lines.some((l) => l.includes(marker))
+      );
+      assert.equal(JSON.parse(outEv.data).projectId, backendId, 'Background terminal output carries canonical backend projectId');
+    }
+
+    // 5. Real Chromium/CDP mobile viewport test (375x667 and 320x568)
+    mobileSession = await launchMobileCdpSession(localUrl);
+    const mobileTarget = mobileSession.target;
+
+    await debugCommand(mobileTarget, 'Emulation.setDeviceMetricsOverride', {
+      width: 375, height: 667, deviceScaleFactor: 2, mobile: true
+    });
+    const evalMobile = async (expr) => (await debugCommand(mobileTarget, 'Runtime.evaluate', {
+      expression: expr, returnByValue: true
+    })).result.value;
+
+    await eventually(async () => (await evalMobile("document.getElementById('conn-label')?.textContent")) === 'Live' &&
+      (await evalMobile("document.querySelectorAll('.project-card').length")) >= 3,
+    'Mobile Web UI connected live and rendered project cards');
+
+    assert.equal(await evalMobile("document.getElementById('readonly-badge')?.textContent.trim()"), 'Read-Only');
+    assert.ok(await evalMobile('document.documentElement.scrollWidth <= window.innerWidth'),
+      'Zero horizontal overflow at 375px mobile width');
+    assert.equal(await evalMobile("document.querySelectorAll('form, textarea').length"), 0,
+      'Mobile UI has zero <form> or <textarea> controls');
+    assert.ok(await evalMobile(`Boolean(document.querySelector('[data-project-id="${backendId}"] .terminal-card'))`),
+      'Mobile UI groups backend terminal under backend project card');
+    if (backHasShellInt) {
+      await eventually(async () => await evalMobile("document.body.textContent.includes('ORCAL_REMOTE_BG_STREAM_OK')"),
+        'Mobile UI displays streamed background terminal output');
+    }
+
+    await debugCommand(mobileTarget, 'Emulation.setDeviceMetricsOverride', {
+      width: 320, height: 568, deviceScaleFactor: 2, mobile: true
+    });
+    await delay(50);
+    assert.ok(await evalMobile('document.documentElement.scrollWidth <= window.innerWidth'),
+      'Zero horizontal overflow at 320px mobile width');
+
+    // 6. Token regeneration invalidates old token, updates QR SVG, and expires mobile client
+    await eventually(() => evalWebview(connectPanel, `
+      const btn = view.querySelector('#regen-token-btn');
+      if (!btn) return false;
+      btn.click();
+      return true;
+    `), 'Clicked Regenerate Token');
+
+    const newUrl = await eventually(async () => {
+      const val = await evalWebview(connectPanel, "return view.querySelector('#url-input')?.value;");
+      return val && val !== lanUrl ? val : undefined;
+    }, 'Regenerated URL updated in Connect panel');
+    const newToken = new URL(newUrl).searchParams.get('token');
+    assert.ok(newToken && newToken !== token, 'Regenerated token strictly differs from old token');
+    const newQrSvg = await evalWebview(connectPanel, "return view.querySelector('#qr-frame svg')?.outerHTML;");
+    assert.equal(decodeQrSvg(newQrSvg).payload, newUrl, 'Regenerated QR SVG decodes to new URL');
+
+    const oldRes = await fetch(`${localBase}/api/state?token=${encodeURIComponent(token)}`);
+    assert.equal(oldRes.status, 401, 'Old token rejected with 401 after regeneration');
+    const newRes = await fetch(`${localBase}/api/state?token=${encodeURIComponent(newToken)}`);
+    assert.equal(newRes.status, 200, 'New token accepted after regeneration');
+
+    await eventually(async () => (await evalMobile("document.getElementById('conn-label')?.textContent")) === 'Session Expired',
+      'Mobile UI stopped retries and rendered Session Expired after 401 probe');
+
+    await mobileSession.close();
+    mobileSession = undefined;
+    sseClient.close();
+    sseClient = undefined;
+
+    // 7. Closing Connect panel keeps server alive; disconnectRemote stops it
+    await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
+    const aliveAfterClose = await fetch(`${localBase}/api/state?token=${encodeURIComponent(newToken)}`);
+    assert.equal(aliveAfterClose.status, 200, 'Closing Connect panel tab preserves active server');
+
+    await vscode.commands.executeCommand('orcal.disconnectRemote');
+    await eventually(async () =>
+      (await evalWebview(sidebar, "return view.querySelector('#connect-remote')?.classList.contains('active');")) === false,
+    'Sidebar #connect-remote cleared active state after disconnect');
+    await assert.rejects(() => fetch(`${localBase}/api/state?token=${encodeURIComponent(newToken)}`));
+
+    // 8. Remote Internet mode via publicUrl + independent QR decode
+    await remoteConfig.update('publicUrl', 'https://orcal-e2e.example.com/subpath/', vscode.ConfigurationTarget.Global);
+    const remoteStart = await vscode.commands.executeCommand('orcal.connectRemote');
+    assert.equal(remoteStart.running, true);
+    const remotePanel = await eventually(() => findWebviewWithSelector('#mode-remote'), 'Reopened Connect panel');
+    await eventually(() => evalWebview(remotePanel, `
+      const btn = view.querySelector('#mode-remote');
+      if (!btn) return false;
+      btn.click();
+      return true;
+    `), 'Switched Connect panel to Remote mode');
+
+    const remoteUrl = await eventually(async () => {
+      const val = await evalWebview(remotePanel, "return view.querySelector('#url-input')?.value;");
+      return val?.startsWith('https://orcal-e2e.example.com/subpath/?token=') ? val : undefined;
+    }, 'Remote URL rendered with configured publicUrl and subpath');
+    const remoteQrSvg = await evalWebview(remotePanel, "return view.querySelector('#qr-frame svg')?.outerHTML;");
+    assert.equal(decodeQrSvg(remoteQrSvg).payload, remoteUrl, 'Remote mode QR SVG decodes to exact publicUrl');
+  } finally {
+    if (sseClient) sseClient.close();
+    if (mobileSession) {
+      await mobileSession.close().catch(() => {});
+    }
+    await vscode.commands.executeCommand('orcal.disconnectRemote').catch(() => {});
+    await vscode.commands.executeCommand('workbench.action.unlockEditorGroup').catch(() => {});
+    await remoteConfig.update('publicUrl', prevPublicUrl, vscode.ConfigurationTarget.Global);
+    const openProjTabs = vscode.window.tabGroups.all.flatMap((g) => g.tabs).filter(({ input }) =>
+      input instanceof vscode.TabInputText && input.uri.fsPath.endsWith('project.txt')
+    );
+    if (openProjTabs.length) await vscode.window.tabGroups.close(openProjTabs, true);
+    frontTerm.dispose();
+    backTerm.dispose();
+  }
+
+  console.log('Orcal Web Remote Connect E2E test passed: QR decode, auth/405, SSE streaming, 320px/375px mobile UI, token rotation, and Remote mode.');
+}
+
+async function terminalDropTest() {
+  const [front] = vscode.workspace.workspaceFolders;
+  const frontId = front.uri.toString();
+
+  const commands = await vscode.commands.getCommands(true);
+  assert.ok(commands.includes('orcal.sendPathToTerminal'), 'orcal.sendPathToTerminal command is registered');
+  assert.ok(commands.includes('orcal.pasteImageToTerminal'), 'orcal.pasteImageToTerminal command is registered');
+  assert.ok(commands.includes('orcal.dropToTerminal'), 'orcal.dropToTerminal command is registered');
+  assert.ok(commands.includes('orcal.configureDropBehavior'), 'orcal.configureDropBehavior command is registered');
+  assert.ok(commands.includes('orcal.openFileInOrcalTab'), 'orcal.openFileInOrcalTab command is registered');
+
+  const dropCfg = vscode.workspace.getConfiguration('orcal.terminal');
+  const prevDropBehavior = dropCfg.inspect('dropBehavior')?.globalValue;
+  const prevPreventSplit = dropCfg.inspect('preventEditorSplit')?.globalValue;
+
+  const owned = (folder) => vscode.window.terminals.filter(({ creationOptions }) =>
+    creationOptions.env?.ORCAL_PROJECT_ID && creationOptions.cwd?.toString() === folder.uri.toString()
+  );
+
+  await vscode.commands.executeCommand('orcal.switchProject', frontId);
+  await vscode.commands.executeCommand('orcal.newTerminal', frontId);
+  const term = await eventually(() => owned(front)[0], 'Opened Orcal terminal for drop test');
+  await eventually(() => {
+    const active = vscode.window.tabGroups.activeTabGroup.activeTab;
+    return active?.input instanceof vscode.TabInputTerminal && active.label === term.name;
+  }, 'Orcal terminal tab is active before drop test');
+
+  const os = require('node:os');
+  const extDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orcal-ext-drop-'));
+  const extFile = path.join(extDir, 'external note.txt');
+  const wsImage = path.join(front.uri.fsPath, 'sample-drop.png');
+  // Valid 1x1 transparent PNG
+  const png1x1 = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+    'base64'
+  );
+  await fs.writeFile(extFile, 'outside workspace\n');
+  await fs.writeFile(wsImage, png1x1);
+
+  try {
+    // 1. Opening an external file while Orcal terminal is active -> auto-closed & focus returns to terminal
+    await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(extFile));
+    await eventually(() => {
+      const group = vscode.window.tabGroups.activeTabGroup;
+      const hasExtTab = group.tabs.some(({ input }) =>
+        input instanceof vscode.TabInputText && input.uri.fsPath === extFile
+      );
+      return !hasExtTab && group.activeTab?.input instanceof vscode.TabInputTerminal &&
+        group.activeTab.label === term.name;
+    }, 'Dropped external file tab closed automatically and focus returned to Orcal terminal');
+
+    // 1b. Dropping external file onto split edge (ViewColumn.Beside) -> split closes & focus returns to terminal
+    await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(extFile), { viewColumn: vscode.ViewColumn.Beside });
+    await eventually(() => {
+      const hasExtAnywhere = vscode.window.tabGroups.all.some((g) => g.tabs.some(({ input }) =>
+        input instanceof vscode.TabInputText && input.uri.fsPath === extFile
+      ));
+      const active = vscode.window.tabGroups.activeTabGroup.activeTab;
+      return !hasExtAnywhere && active?.input instanceof vscode.TabInputTerminal && active.label === term.name;
+    }, 'Split-edge external file drop closed split tab and returned focus to Orcal terminal');
+
+    // 2. Opening a workspace image while Orcal terminal is active -> auto-closed & focus returns to terminal
+    await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(wsImage));
+    await eventually(() => {
+      const group = vscode.window.tabGroups.activeTabGroup;
+      const hasImgTab = group.tabs.some(({ input }) =>
+        (input instanceof vscode.TabInputCustom || input instanceof vscode.TabInputText) &&
+        input.uri.fsPath === wsImage
+      );
+      return !hasImgTab && group.activeTab?.input instanceof vscode.TabInputTerminal &&
+        group.activeTab.label === term.name;
+    }, 'Dropped workspace image tab closed automatically and focus returned to Orcal terminal');
+
+    // 3. Opening a normal workspace code/text file under default imagesAndExternal must NOT be redirected
+    const wsText = vscode.Uri.joinPath(front.uri, 'project.txt');
+    await vscode.commands.executeCommand('vscode.open', wsText);
+    await eventually(() => {
+      const active = vscode.window.tabGroups.activeTabGroup.activeTab;
+      return active?.input instanceof vscode.TabInputText && active.input.uri.toString() === wsText.toString();
+    }, 'Normal workspace text file opens in editor without being redirected');
+
+    // Close project.txt so we can test allFiles mode cleanly
+    const openWsTabs = vscode.window.tabGroups.all.flatMap((g) => g.tabs).filter(({ input }) =>
+      input instanceof vscode.TabInputText && input.uri.toString() === wsText.toString()
+    );
+    if (openWsTabs.length) await vscode.window.tabGroups.close(openWsTabs, true);
+
+    // 4. Send path & dropToTerminal (including base64 image) focus the Orcal terminal cleanly
+    await vscode.commands.executeCommand('orcal.sendPathToTerminal', wsText);
+    await eventually(() => {
+      const active = vscode.window.tabGroups.activeTabGroup.activeTab;
+      return active?.input instanceof vscode.TabInputTerminal && active.label === term.name;
+    }, 'orcal.sendPathToTerminal focused the active Orcal terminal');
+
+    await vscode.commands.executeCommand('orcal.dropToTerminal', {
+      id: frontId,
+      images: [{ name: 'clip.png', mimeType: 'image/png', base64: png1x1.toString('base64') }]
+    });
+    await eventually(() => {
+      const active = vscode.window.tabGroups.activeTabGroup.activeTab;
+      return active?.input instanceof vscode.TabInputTerminal && active.label === term.name;
+    }, 'orcal.dropToTerminal saved image and kept focus on Orcal terminal');
+
+    // 5. allFiles mode blocks workspace text file from opening in VS Code editor while terminal is focused
+    await dropCfg.update('dropBehavior', 'allFiles', vscode.ConfigurationTarget.Global);
+    await vscode.commands.executeCommand('vscode.open', wsText);
+    await eventually(() => {
+      const hasWsText = vscode.window.tabGroups.all.some((g) => g.tabs.some(({ input }) =>
+        input instanceof vscode.TabInputText && input.uri.toString() === wsText.toString()
+      ));
+      const active = vscode.window.tabGroups.activeTabGroup.activeTab;
+      return !hasWsText && active?.input instanceof vscode.TabInputTerminal && active.label === term.name;
+    }, 'allFiles mode blocked workspace file from opening in editor and kept Orcal terminal focused');
+
+    // Intentional openFileInOrcalTab still opens cleanly inside Orcal even under allFiles mode
+    await vscode.commands.executeCommand('orcal.openFileInOrcalTab', wsText);
+    await eventually(() => {
+      const active = vscode.window.tabGroups.activeTabGroup.activeTab;
+      return active?.input instanceof vscode.TabInputText && active.input.uri.toString() === wsText.toString();
+    }, 'orcal.openFileInOrcalTab intentionally opened file in Orcal tab under allFiles mode');
+
+    // 6. openInOrcalTab mode merges split-dropped file back into Orcal project group
+    const toClose = vscode.window.tabGroups.all.flatMap((g) => g.tabs).filter(({ input }) =>
+      input instanceof vscode.TabInputText && input.uri.toString() === wsText.toString()
+    );
+    if (toClose.length) await vscode.window.tabGroups.close(toClose, true);
+    term.show(false);
+    await eventually(() => {
+      const active = vscode.window.tabGroups.activeTabGroup.activeTab;
+      return active?.input instanceof vscode.TabInputTerminal && active.label === term.name;
+    }, 'Returned focus to Orcal terminal before openInOrcalTab split test');
+    const termColumn = vscode.window.tabGroups.activeTabGroup.viewColumn;
+    await dropCfg.update('dropBehavior', 'openInOrcalTab', vscode.ConfigurationTarget.Global);
+    await vscode.commands.executeCommand('vscode.open', wsText, { viewColumn: vscode.ViewColumn.Beside });
+    await eventually(() => {
+      const activeGroup = vscode.window.tabGroups.activeTabGroup;
+      const active = activeGroup.activeTab;
+      return activeGroup.viewColumn === termColumn &&
+        active?.input instanceof vscode.TabInputText &&
+        active.input.uri.toString() === wsText.toString();
+    }, 'openInOrcalTab merged split-opened file into the Orcal terminal group');
+  } finally {
+    await dropCfg.update('dropBehavior', prevDropBehavior, vscode.ConfigurationTarget.Global);
+    await dropCfg.update('preventEditorSplit', prevPreventSplit, vscode.ConfigurationTarget.Global);
+    term.dispose();
+    await fs.rm(extDir, { recursive: true, force: true }).catch(() => {});
+    await fs.rm(wsImage, { force: true }).catch(() => {});
+  }
+
+  console.log('Orcal terminal drop E2E test passed: split/external/image redirect, allFiles mode, openInOrcalTab merge, and drop/sendPath commands.');
+}
+
+async function agentSessionTest() {
+  const [front] = vscode.workspace.workspaceFolders;
+  const frontId = front.uri.toString();
+
+  const commands = await vscode.commands.getCommands(true);
+  assert.ok(commands.includes('orcal.newAgentTerminal'), 'orcal.newAgentTerminal command is registered');
+
+  const termCfg = vscode.workspace.getConfiguration('orcal.terminal');
+  assert.equal(termCfg.get('autoResumeAgents'), 'auto', 'autoResumeAgents defaults to auto');
+  assert.equal(termCfg.get('useTmuxPersistence'), false, 'useTmuxPersistence defaults to false');
+
+  await vscode.commands.executeCommand('orcal.projects.focus');
+  const sidebar = await eventually(() => findWebviewWithSelector('#new-agent-terminal'), 'Sidebar renders #new-agent-terminal launcher');
+  const launcherText = await evalWebview(sidebar, "return view.querySelector('#new-agent-terminal')?.textContent?.trim();");
+  assert.equal(launcherText, '+ Agent', 'Sidebar renders + Agent launcher pill');
+
+  let agentTerm;
+  try {
+    await vscode.commands.executeCommand('orcal.switchProject', frontId);
+    await vscode.commands.executeCommand('orcal.newAgentTerminal', frontId, 'claude', false);
+    agentTerm = await eventually(
+      () => vscode.window.terminals.find((t) => t.name.startsWith(`${front.name} · Claude`)),
+      'Created dedicated Claude agent terminal tab'
+    );
+
+    await eventually(async () => {
+      const badge = await evalWebview(sidebar, "return view.querySelector('#terminals .agent-badge.agent-claude')?.textContent?.trim();");
+      return badge === 'claude';
+    }, 'Sidebar renders .agent-badge.agent-claude for the agent terminal');
+
+    const sessionInfo = await vscode.commands.executeCommand('orcal.connectRemote');
+    assert.equal(sessionInfo.running, true);
+    const stateRes = await fetch(`http://127.0.0.1:${sessionInfo.port}/api/state?token=${encodeURIComponent(sessionInfo.token)}`);
+    assert.equal(stateRes.status, 200);
+    const snap = await stateRes.json();
+    const frontProj = snap.projects.find((p) => p.id === frontId);
+    assert.ok(
+      frontProj?.terminals.some((t) => t.agent === 'claude' && t.name === agentTerm.name),
+      'Web Remote Connect snapshot exposes agent kind on terminal entry'
+    );
+  } finally {
+    await vscode.commands.executeCommand('orcal.disconnectRemote').catch(() => {});
+    if (agentTerm) agentTerm.dispose();
+  }
+
+  console.log('Orcal AI agent session E2E test passed: + Agent launcher, dedicated agent terminal, sidebar badge, and remote snapshot.');
+}
+
+async function runWithTimeout(label, fn, timeoutMs) {
   const deadline = new AbortController();
   try {
     await Promise.race([
-      smokeTest(),
-      delay(30000, undefined, { signal: deadline.signal }).then(() => assert.fail('Orcal smoke test timed out'))
+      fn(),
+      delay(timeoutMs, undefined, { signal: deadline.signal }).then(() => assert.fail(`${label} timed out`))
     ]);
   } finally {
     deadline.abort();
   }
+}
+
+async function run() {
+  await runWithTimeout('Orcal smoke test', smokeTest, 30000);
+  await runWithTimeout('Orcal Web Remote Connect test', remoteConnectTest, 30000);
+  await runWithTimeout('Orcal terminal drop test', terminalDropTest, 30000);
+  await runWithTimeout('Orcal AI agent session test', agentSessionTest, 30000);
 }
 
 module.exports = { run };

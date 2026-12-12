@@ -4,6 +4,9 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const assert = require('node:assert/strict');
 const { downloadAndUnzipVSCode, runTests } = require('@vscode/test-electron');
+const { runAll: runRemoteUnitTests } = require('./remote.unit.cjs');
+const { runAll: runDropUnitTests } = require('./drop.unit.cjs');
+const { runAll: runAgentUnitTests } = require('./agent.unit.cjs');
 
 function runRestartTest(executable, root, folders) {
   const profile = path.join(root, 'restart');
@@ -30,30 +33,88 @@ function runRestartTest(executable, root, folders) {
   }));
   fs.copyFileSync(path.join(__dirname, 'restart.cjs'), path.join(probe, 'restart.cjs'));
 
+  const mockBin = path.join(root, 'mock-bin');
+  const mockZdotdir = path.join(root, 'mock-zdotdir');
+  const agentLog = path.join(root, 'claude-invocations.log');
+  const agentWorkspace = path.join(root, 'AgentRestart.code-workspace');
+  fs.mkdirSync(mockBin, { recursive: true });
+  fs.mkdirSync(mockZdotdir, { recursive: true });
+  fs.writeFileSync(
+    path.join(mockZdotdir, '.zshrc'),
+    `export PATH=${JSON.stringify(mockBin)}:"$PATH"\n`
+  );
+  fs.writeFileSync(agentWorkspace, workspaceContents);
+  const mockClaude = path.join(mockBin, 'claude');
+  fs.writeFileSync(
+    mockClaude,
+    [
+      '#!/bin/sh',
+      `printf '%s\\t%s\\n' "$(pwd)" "$*" >> ${JSON.stringify(agentLog)}`,
+      'case "$*" in',
+      '  *--resume*|*--continue*)',
+      '    echo "ORCAL_AGENT_RESUMED:$*"',
+      '    exit 0',
+      '    ;;',
+      'esac',
+      'echo "ORCAL_AGENT_STARTED:$*"',
+      'sleep 30'
+    ].join('\n'),
+    { mode: 0o755 }
+  );
+
   // VS Code's extension test mode uses in-memory storage. Use a regular
   // development host and the same isolated profile for each application launch.
-  for (const phase of ['prepare', 'restore', 'restore-again', 'prepare-unavailable', 'reopen-unavailable']) {
+  for (const phase of [
+    'prepare',
+    'restore',
+    'restore-again',
+    'prepare-agent',
+    'restore-agent',
+    'prepare-unavailable',
+    'reopen-unavailable'
+  ]) {
     if (phase === 'prepare-unavailable') {
       fs.writeFileSync(settingsPath, JSON.stringify({ ...settings, 'terminal.integrated.enablePersistentSessions': false }));
     }
-    const resultFile = path.join(root, `restart-${phase}.json`);
+    const targetWorkspace = phase.endsWith('-unavailable')
+      ? unavailableWorkspace
+      : phase.endsWith('-agent')
+        ? agentWorkspace
+        : workspace;
+    const phaseEnv = {
+      ...process.env,
+      ORCAL_RESTART_PHASE: phase,
+      ORCAL_RESTART_RESULT: path.join(root, `restart-${phase}.json`),
+      ORCAL_RESTART_PROFILE: profile,
+      ORCAL_AGENT_LOG: agentLog,
+      ...(phase.endsWith('-agent')
+        ? {
+            PATH: `${mockBin}${path.delimiter}${process.env.PATH ?? ''}`,
+            ZDOTDIR: mockZdotdir
+          }
+        : {})
+    };
+    const resultFile = phaseEnv.ORCAL_RESTART_RESULT;
     const child = spawnSync(executable, [
-      phase.endsWith('-unavailable') ? unavailableWorkspace : workspace,
+      targetWorkspace,
       '--user-data-dir', profile, '--extensions-dir', path.join(root, 'extensions'),
       '--disable-workspace-trust', '--skip-welcome', '--skip-release-notes', '--disable-updates',
       '--no-sandbox', '--disable-gpu-sandbox', '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1',
       `--extensionDevelopmentPath=${path.join(__dirname, '..')}`, `--extensionDevelopmentPath=${probe}`
-    ], { env: { ...process.env, ORCAL_RESTART_PHASE: phase, ORCAL_RESTART_RESULT: resultFile, ORCAL_RESTART_PROFILE: profile },
+    ], { env: phaseEnv,
       stdio: 'inherit', timeout: 30000 });
     if (child.error) throw child.error;
     assert.equal(child.status, 0, `VS Code exited during restart test phase ${phase}`);
     const { error } = JSON.parse(fs.readFileSync(resultFile, 'utf8'));
     assert.equal(error, undefined, error);
   }
-  console.log('Orcal restart test passed: terminal tabs and scrollback survived two full restarts, and an unavailable session reopened.');
+  console.log('Orcal restart test passed: terminal tabs, scrollback, and active AI agent sessions survived full restarts, and an unavailable session reopened.');
 }
 
 async function main() {
+  await runRemoteUnitTests();
+  await runDropUnitTests();
+  await runAgentUnitTests();
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'orcal-vscode-')));
   const userData = path.join(root, 'user-data');
   const folders = ['front end', 'dịch vụ', 'tools'];
