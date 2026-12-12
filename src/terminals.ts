@@ -16,6 +16,7 @@ import {
   type PersistedAgentSession,
   type ProcessEntry
 } from './agentSessions';
+import type { HookSession } from './sessionHooks';
 
 const projectTag = 'ORCAL_PROJECT_ID';
 const sessionTag = 'ORCAL_TERMINAL_ID';
@@ -99,6 +100,9 @@ export class ProjectTerminals implements vscode.Disposable {
   private readonly revivedTabs = new WeakMap<vscode.Tab, vscode.Terminal>();
   private readonly revivedTabPositions = new Map<string, vscode.Terminal>();
   private readonly pendingAgentResumes = new Set<string>();
+  /** Conversation each terminal's running agent reported, to tell a nested agent from a switch. */
+  private readonly hookSessions = new Map<string, string>();
+  private readonly switchedSessions = new Set<string>();
   private readonly agentEndTimers = new WeakMap<vscode.Terminal, ReturnType<typeof setTimeout>>();
   private readonly activityStates = new Map<string, AgentStateSnapshot>();
   private readonly running = new WeakMap<vscode.Terminal, Set<vscode.TerminalShellExecution>>();
@@ -834,6 +838,7 @@ export class ProjectTerminals implements vscode.Disposable {
     if (!record) return false;
     const detected = detectAgentFromCommand(commandLine);
     if (!detected) return false;
+    this.hookSessions.delete(record.id);
     const prevAgent = record.agent;
     const nextAgent: PersistedAgentSession = {
       kind: detected.kind,
@@ -869,6 +874,7 @@ export class ProjectTerminals implements vscode.Disposable {
       }
       const latest = this.identify(terminal);
       if (!latest?.agent?.wasRunning) return;
+      this.hookSessions.delete(latest.id);
       const updated: TerminalRecord = {
         ...latest,
         agent: { ...latest.agent, wasRunning: false, updatedAt: new Date().toISOString() }
@@ -879,6 +885,31 @@ export class ProjectTerminals implements vscode.Disposable {
     }, 600);
     timer.unref?.();
     this.agentEndTimers.set(terminal, timer);
+  }
+
+  /** Stores the conversation id an agent reported. Returns false for a terminal this window does not own. */
+  async noteHookSession(session: HookSession): Promise<boolean> {
+    const entry = this.live().find(({ record }) => record.id === session.terminalId);
+    if (!entry) return false;
+    const { record, terminal } = entry;
+    const { kind, sessionId } = session;
+    if (session.switched) this.switchedSessions.add(sessionId);
+    if (!session.resumable) return true;
+    const current = this.hookSessions.get(record.id);
+    // An agent run by another agent inherits the terminal; it must not replace the user's conversation.
+    if (current && current !== sessionId && !this.switchedSessions.has(sessionId)) return true;
+    this.switchedSessions.delete(sessionId);
+    this.hookSessions.set(record.id, sessionId);
+    const previous = record.agent?.kind === kind ? record.agent : undefined;
+    if (previous?.sessionId === sessionId && previous.hooked) return true;
+    const updated: TerminalRecord = {
+      ...record,
+      agent: { ...previous, kind, sessionId, hooked: true, wasRunning: true, updatedAt: new Date().toISOString() }
+    };
+    const recovered = this.recovered.get(terminal);
+    if (recovered) recovered.record = updated;
+    await this.saveRecords([updated]);
+    return true;
   }
 
   async syncAgentsFromProcesses(processes: readonly ProcessEntry[]): Promise<boolean> {
@@ -892,7 +923,9 @@ export class ProjectTerminals implements vscode.Disposable {
       const detected = findDescendantAgentInProcesses(pid, processes);
       if (detected) {
         const prev = record.agent;
-        const nextSessionId = detected.sessionId ?? (prev?.kind === detected.kind ? prev.sessionId : undefined);
+        const hooked = prev?.kind === detected.kind && prev.hooked;
+        const nextSessionId = (hooked ? prev.sessionId : detected.sessionId) ??
+          (prev?.kind === detected.kind ? prev.sessionId : undefined);
         if (!prev?.wasRunning || prev.kind !== detected.kind || prev.sessionId !== nextSessionId || record.pid !== pid) {
           const updated: TerminalRecord = {
             ...record,
@@ -901,6 +934,7 @@ export class ProjectTerminals implements vscode.Disposable {
               kind: detected.kind,
               command: detected.command,
               sessionId: nextSessionId,
+              ...(hooked ? { hooked } : {}),
               wasRunning: true,
               updatedAt: new Date(now).toISOString()
             }
@@ -911,6 +945,8 @@ export class ProjectTerminals implements vscode.Disposable {
         }
       } else if (
         record.agent?.wasRunning &&
+        // A revived shell has no agent yet; keep the flag until it has been resumed.
+        !this.pendingAgentResumes.has(record.id) &&
         !this.running.get(terminal)?.size &&
         now - Date.parse(record.agent.updatedAt || '') > 3500
       ) {

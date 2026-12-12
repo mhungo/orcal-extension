@@ -9,6 +9,8 @@ export interface PersistedAgentSession {
   kind: AgentKind;
   command?: string;
   sessionId?: string;
+  /** The id came from the CLI's hook, which outranks the arguments it was started with. */
+  hooked?: boolean;
   wasRunning: boolean;
   updatedAt: string;
 }

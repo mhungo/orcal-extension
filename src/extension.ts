@@ -10,6 +10,7 @@ import {
   shouldNotifyAgentTransition,
   type AgentAlertMode
 } from './agentState';
+import { drainEvents, hooksInstalled, installHooks, removeHooks } from './sessionHooks';
 import {
   createGitWorktree,
   getGitTopLevel,
@@ -1151,6 +1152,33 @@ export function activate(context: vscode.ExtensionContext): void {
     })();
   };
 
+  let readingHookSessions = false;
+  const readHookSessions = async () => {
+    if (readingHookSessions) return;
+    readingHookSessions = true;
+    try {
+      await drainEvents((session) => terminals.noteHookSession(session));
+    } catch (error) {
+      console.warn('Orcal: could not read agent session events.', error);
+    } finally {
+      readingHookSessions = false;
+    }
+  };
+
+  if (context.extensionMode === vscode.ExtensionMode.Production) {
+    void run(async () => {
+      if (await hooksInstalled()) {
+        await installHooks();
+      } else if (!context.globalState.get('orcal.sessionHooksAsked')) {
+        const choice = await vscode.window.showInformationMessage(
+          'Let Claude Code and Antigravity report their conversation id so Orcal resumes the right one? This adds hooks to your user settings.',
+          'Enable', 'Not Now');
+        if (choice) await context.globalState.update('orcal.sessionHooksAsked', true);
+        if (choice === 'Enable') await vscode.commands.executeCommand('orcal.enableSessionHooks');
+      }
+    });
+  }
+
   context.subscriptions.push(
     files,
     branches,
@@ -1203,6 +1231,17 @@ export function activate(context: vscode.ExtensionContext): void {
     fileCommand('orcal.newProjectFolder', (entry) => files.create(entry, true)),
     fileCommand('orcal.renameProjectFile', async (entry) => { if (entry) await files.rename(entry); }),
     vscode.commands.registerCommand('orcal.addProject', () => run(() => projects.add())),
+    vscode.commands.registerCommand('orcal.enableSessionHooks', () => run(async () => {
+      const installed = await installHooks();
+      void vscode.window.showInformationMessage(installed.length
+        ? `Orcal records ${installed.join(' and ')} conversation ids. Restart agents that are already running.`
+        : 'Neither Claude Code nor Antigravity is set up for this user.');
+    })),
+    vscode.commands.registerCommand('orcal.disableSessionHooks', () => run(async () => {
+      await removeHooks();
+      await context.globalState.update('orcal.sessionHooksAsked', true);
+      void vscode.window.showInformationMessage('Removed the Orcal agent hooks.');
+    })),
     vscode.commands.registerCommand('orcal.scanProjects', (uri?: vscode.Uri | string) =>
       run(() => projects.scan(typeof uri === 'string' ? vscode.Uri.parse(uri) : uri))),
     vscode.commands.registerCommand('orcal.openWorkspace', (uri?: vscode.Uri | string) =>
@@ -2043,6 +2082,10 @@ export function activate(context: vscode.ExtensionContext): void {
     if (vscode.workspace.workspaceFile?.scheme === 'file') {
       await vscode.commands.executeCommand('orcal.projects.focus', { preserveFocus: true });
     }
+    // Ids reported just before the window closed must be known before resuming.
+    await readHookSessions();
+    const poll = setInterval(() => void readHookSessions(), 1000);
+    context.subscriptions.push({ dispose: () => clearInterval(poll) });
     const resumed = await terminals.resumePendingAgents();
     if (resumed > 0) {
       view.refresh();
