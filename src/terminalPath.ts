@@ -198,7 +198,7 @@ async function pruneOldDroppedFiles(dir: string, maxAgeMs: number): Promise<void
     const cutoff = Date.now() - maxAgeMs;
     await Promise.all(
       entries.map(async (entry) => {
-        if (!entry.startsWith('drop-') && !entry.startsWith('clipboard-')) return;
+        if (!entry.startsWith('drop-') && !entry.startsWith('clipboard-') && !entry.startsWith('remote-')) return;
         const full = path.join(dir, entry);
         try {
           const stat = await fs.promises.stat(full);
@@ -237,6 +237,45 @@ export async function saveDroppedImageBuffer(
   const ext = resolveImageExtension(options.mimeType, options.fileName);
   const prefix = options.prefix ?? 'drop';
   const name = `${prefix}-${Date.now()}-${randomBytes(4).toString('hex')}${ext}`;
+  const target = path.join(dir, name);
+  await fs.promises.writeFile(target, data);
+  return target;
+}
+
+const ALLOWED_UPLOAD_EXTENSIONS = new Set([
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp', '.heic', '.heif', '.avif',
+  '.txt', '.log', '.md', '.json', '.yaml', '.yml', '.csv', '.xml', '.html', '.css', '.js', '.ts', '.pdf',
+]);
+
+export interface SaveUploadedFileOptions {
+  fileName?: string;
+  mimeType?: string;
+  baseDir?: string;
+  maxAgeMs?: number;
+}
+
+export async function saveUploadedFileBuffer(
+  data: Buffer,
+  options: SaveUploadedFileOptions = {}
+): Promise<string> {
+  if (!data || data.byteLength === 0) {
+    throw new Error('Uploaded file data is empty.');
+  }
+  const dir = path.join(options.baseDir ?? os.tmpdir(), 'orcal-drops');
+  await fs.promises.mkdir(dir, { recursive: true });
+  void pruneOldDroppedFiles(dir, options.maxAgeMs ?? DEFAULT_DROP_MAX_AGE_MS);
+
+  const rawBase = path.basename(options.fileName || 'upload');
+  const rawExt = path.extname(rawBase).toLowerCase();
+  const ext = ALLOWED_UPLOAD_EXTENSIONS.has(rawExt)
+    ? rawExt
+    : (options.mimeType?.startsWith('image/') ? resolveImageExtension(options.mimeType, rawBase) : '.txt');
+  const rawStem = path.basename(rawBase, path.extname(rawBase))
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32) || 'file';
+
+  const name = `remote-${Date.now()}-${randomBytes(3).toString('hex')}-${rawStem}${ext}`;
   const target = path.join(dir, name);
   await fs.promises.writeFile(target, data);
   return target;

@@ -884,6 +884,11 @@ test('TerminalOutputTracker: ANSI/OSC stripping, \\r overwrite, 500-line & 200k-
   const firstCode = surLines[0].charCodeAt(0);
   assert.ok(firstCode < 0xdc00 || firstCode > 0xdfff, `Leading lone low surrogate leaked: 0x${firstCode.toString(16)}`);
 
+  // CSI cursor-forward (C), next-line (E), and erase-line (2K) preserve readable TUI spacing
+  const { sanitizeTerminalOutput } = require('../out/terminalOutput.js');
+  assert.equal(sanitizeTerminalOutput('Hello\x1b[1CWorld\x1b[1ENext'), 'Hello World\nNext');
+  assert.equal(sanitizeTerminalOutput('old\x1b[2Knew'), 'old\rnew');
+
   // deleteSession cleanup
   tracker.deleteSession('s1');
   assert.equal(tracker.getOutput('s1'), undefined);
@@ -894,33 +899,32 @@ test('TerminalOutputTracker: ANSI/OSC stripping, \\r overwrite, 500-line & 200k-
 // Suite 3: src/remotePage.ts (out/remotePage.js)
 // ============================================================================
 
-test('remotePage: responsive read-only HTML, relative API URLs, favicon, and 401 session-expired handler', () => {
+test('remotePage: bright light-first interactive HTML, relative API URLs, favicon, and 401 session-expired handler', () => {
   const { renderRemotePage } = require('../out/remotePage.js');
   const html = renderRemotePage();
 
   assert.match(html, /<!doctype html>/i);
   assert.match(html, /<meta\s+name=["']viewport["']\s+content=["'][^"']*width=device-width,\s*initial-scale=1/i);
   assert.match(html, /<link\s+rel=["']icon["']\s+href=["']data:,["']/i);
+  assert.ok(html.includes('data-theme="light"') && html.includes('data-term-theme="light"'), 'Must default to clean light theme');
   assert.match(html, /Read-Only/);
+  assert.match(html, /Interactive/);
 
   // Relative API endpoints (no leading slash) for subpath-prefixed publicUrl support
-  assert.ok(html.includes('api/stream'), 'Must reference relative api/stream');
-  assert.ok(html.includes('api/state'), 'Must reference relative api/state');
-  assert.ok(!html.includes("'/api/stream'") && !html.includes('"/api/stream"'), 'Must not hardcode /api/stream');
-  assert.ok(!html.includes("'/api/state'") && !html.includes('"/api/state"'), 'Must not hardcode /api/state');
+  for (const endpoint of ['api/stream', 'api/state', 'api/terminal/input', 'api/terminal/key', 'api/terminal/new', 'api/terminal/resume']) {
+    assert.ok(html.includes(endpoint), `Must reference relative ${endpoint}`);
+    assert.ok(!html.includes(`'/${endpoint}'`) && !html.includes(`"/${endpoint}"`), `Must not hardcode /${endpoint}`);
+  }
 
   // 401/403 probe stops EventSource and retries, and 200,000-char client FIFO cap is enforced
   assert.ok(html.includes('401') && html.includes('403'), 'Must explicitly handle 401/403 token invalidation');
   assert.ok(html.includes('200000') || html.includes('200_000'), 'Must enforce 200,000-char client FIFO cap');
 
-  // Zero external assets, zero terminal-input forms/textareas, textContent only
+  // Zero external assets, zero innerHTML, zero <form>/<textarea>
   assert.ok(!/<form\b/i.test(html), 'Must not contain <form>');
   assert.ok(!/<textarea\b/i.test(html), 'Must not contain <textarea>');
   assert.ok(!html.includes('innerHTML'), 'Must not use innerHTML for terminal/project rendering');
-  const inputs = [...html.matchAll(/<input\b[^>]*>/gi)].map((m) => m[0]);
-  for (const input of inputs) {
-    assert.match(input, /filter|search/i, `Only read-only filter inputs permitted, saw: ${input}`);
-  }
+  assert.ok(html.includes('fs-input') && html.includes('fs-send-btn') && html.includes('fs-quick-keys'), 'Must include interactive terminal composer & quick-keys');
   assert.ok(html.includes('scrollAutoScrollTerminalsToBottom'), 'Must scroll auto-scroll terminals to bottom by default');
   assert.ok(html.includes('terminal-modal') && html.includes('openTerminalModal') && html.includes('fs-close'), 'Must include full-screen terminal detail modal');
   assert.ok(!/<(?:script|link|img)[^>]+src=["']https?:/i.test(html), 'Zero external network scripts/assets');
@@ -1140,6 +1144,56 @@ test('remoteServer: token auth, 405 read-only, malformed URL, security headers, 
       assert.equal(r2.projects[0].name, 'dynamic-v2');
     } finally {
       await dynServer.stop();
+    }
+
+    // 10. Interactive mode: authenticated POST actions, validation, untrusted 403, and live read-only toggle
+    const recorded = [];
+    let trusted = true;
+    const interactiveServer = new RemoteServer({
+      host: '127.0.0.1',
+      port: 0,
+      token: 'inter-tok',
+      allowInteraction: true,
+      getSnapshot: () => ({ ...snapshot, readOnly: false, workspaceTrusted: trusted }),
+      handlers: {
+        sendTerminalInput: async (req) => { recorded.push(['input', req]); return { ok: true, terminalId: req.terminalId }; },
+        sendTerminalKey: async (req) => { recorded.push(['key', req]); return { ok: true, terminalId: req.terminalId }; },
+        createTerminal: async (req) => { recorded.push(['new', req]); return { ok: true, terminalId: 't-new' }; },
+        focusTerminal: async (req) => { recorded.push(['focus', req]); return { ok: true, terminalId: req.terminalId }; },
+        resumeTerminalAgent: async (req) => { recorded.push(['resume', req]); return { ok: true, terminalId: req.terminalId }; },
+        switchProject: async (req) => { recorded.push(['switch', req]); return { ok: true }; }
+      }
+    });
+    const iPort = await interactiveServer.start();
+    const iBase = `http://127.0.0.1:${iPort}`;
+    try {
+      const post = (endpoint, body, tok = 'inter-tok') => fetch(`${iBase}${endpoint}?token=${tok}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+
+      assert.equal((await post('/api/terminal/input', { projectId: 'file:///repo/front', terminalId: 't-1', text: 'ls' }, 'bad')).status, 401);
+      assert.equal((await post('/api/terminal/input', { projectId: 'file:///repo/front', terminalId: 't-1', text: 'echo hi', submit: true })).status, 200);
+      assert.equal((await post('/api/terminal/key', { projectId: 'file:///repo/front', terminalId: 't-1', key: 'ctrl+c' })).status, 200);
+      assert.equal((await post('/api/terminal/key', { projectId: 'file:///repo/front', terminalId: 't-1', key: 'bad-key' })).status, 400);
+      assert.equal((await post('/api/terminal/new', { projectId: 'file:///repo/front', agent: 'claude' })).status, 200);
+      assert.equal((await post('/api/terminal/new', { projectId: 'file:///repo/front', agent: 'unknown' })).status, 400);
+      assert.equal((await post('/api/terminal/focus', { projectId: 'file:///repo/front', terminalId: 't-1' })).status, 200);
+      assert.equal((await post('/api/terminal/resume', { projectId: 'file:///repo/front', terminalId: 't-1' })).status, 200);
+      assert.equal((await post('/api/project/switch', { projectId: 'file:///repo/front' })).status, 200);
+      assert.equal(recorded.length, 6);
+
+      // Untrusted workspace blocks writes with 403
+      trusted = false;
+      assert.equal((await post('/api/terminal/input', { projectId: 'file:///repo/front', terminalId: 't-1', text: 'ls' })).status, 403);
+      trusted = true;
+
+      // Live toggle back to read-only blocks POST with 405
+      interactiveServer.setAllowInteraction(false);
+      assert.equal((await post('/api/terminal/input', { projectId: 'file:///repo/front', terminalId: 't-1', text: 'ls' })).status, 405);
+    } finally {
+      await interactiveServer.stop();
     }
   } finally {
     for (const client of openClients) client.close();

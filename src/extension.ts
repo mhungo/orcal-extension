@@ -1,18 +1,46 @@
+import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { Projects, projectColorToken } from './projects';
 import { ProjectsView } from './view';
 import { ProjectTerminals, projectKey, type TerminalOpenOptions } from './terminals';
 import { getAgentDisplayName, listSystemProcesses, type AgentKind } from './agentSessions';
+import { captureTmuxPane, readLiveAgentTranscript } from './agentTranscript';
+import {
+  classifyAgentActivity,
+  shouldNotifyAgentTransition,
+  type AgentAlertMode
+} from './agentState';
+import {
+  createGitWorktree,
+  getGitTopLevel,
+  listGitWorktrees,
+  removeGitWorktree
+} from './gitWorktrees';
+import {
+  formatDiffCommentForAgent,
+  getFileDiffDetail,
+  getProjectDiffSummary
+} from './gitDiff';
+import {
+  buildPrFeedbackPrompt,
+  commitProjectChanges,
+  createProjectPr,
+  getProjectPrStatus,
+  pushProjectBranch
+} from './gitPr';
 import { ProjectEditorGroups } from './editorGroups';
 import { ProjectFiles, type FileEntry } from './projectFiles';
 import { chooseDestination } from './navigation';
 import { ProjectBranches } from './git';
 import { TerminalOutputTracker } from './terminalOutput';
 import { RemoteConnectController } from './remoteConnect';
+import type { RemoteActionHandlers, RemoteTerminalKey } from './remoteTypes';
 import {
   parseUriList,
+  quotePathForShell,
   readClipboardImageToFile,
   saveDroppedImageBuffer,
+  saveUploadedFileBuffer,
   shouldRedirectDroppedTab,
   shouldRouteSplitTabIntoOrcal,
   type TerminalDropBehavior
@@ -30,8 +58,461 @@ export function activate(context: vscode.ExtensionContext): void {
   const groups = new ProjectEditorGroups(() => terminals.tabProjects());
   const branches = new ProjectBranches();
   const tracker = new TerminalOutputTracker();
+  const REMOTE_KEY_SEQUENCES: Record<RemoteTerminalKey, string> = {
+    'ctrl+c': '\x03',
+    'ctrl+d': '\x04',
+    'ctrl+l': '\x0c',
+    enter: '\r',
+    esc: '\x1b',
+    tab: '\t',
+    up: '\x1b[A',
+    down: '\x1b[B',
+    y: 'y\r',
+    n: 'n\r',
+  };
+
+  const projectGitMeta = new Map<string, { changedFilesCount: number; isWorktree: boolean }>();
+  const lastAgentNotified = new Map<string, number>();
+
+  const readAgentAlertMode = (): AgentAlertMode => {
+    const raw = vscode.workspace.getConfiguration('orcal.notifications').get<string>('agentAlerts', 'needsInput');
+    if (raw === 'all' || raw === 'off') return raw;
+    return 'needsInput';
+  };
+
+  const refreshProjectGitMeta = async (folder?: vscode.WorkspaceFolder) => {
+    const targets = folder ? [folder] : projects.folders;
+    let changed = false;
+    await Promise.all(targets.map(async (f) => {
+      if (f.uri.scheme !== 'file') return;
+      const id = f.uri.toString();
+      try {
+        const [diff, worktrees] = await Promise.all([
+          getProjectDiffSummary(f.uri.fsPath),
+          listGitWorktrees(f.uri.fsPath),
+        ]);
+        const normalizedFolder = path.resolve(f.uri.fsPath);
+        const matchingWt = worktrees.find((w) => path.resolve(w.path) === normalizedFolder);
+        const next = {
+          changedFilesCount: diff.isGitRepo ? diff.files.length : 0,
+          isWorktree: Boolean(matchingWt && !matchingWt.isMain),
+        };
+        const prev = projectGitMeta.get(id);
+        if (!prev || prev.changedFilesCount !== next.changedFilesCount || prev.isWorktree !== next.isWorktree) {
+          projectGitMeta.set(id, next);
+          changed = true;
+        }
+      } catch {
+        // Ignore git meta lookup failures for non-git folders
+      }
+    }));
+    if (changed) {
+      view.refresh();
+      remoteConnect.scheduleBroadcast();
+    }
+  };
+
+  const createWorktreeForFolder = async (
+    folder: vscode.WorkspaceFolder,
+    branchName: string,
+    agentKind?: AgentKind
+  ): Promise<{ worktreePath: string; branch: string; copiedFiles: string[]; setupScript?: string }> => {
+    const gitCfg = vscode.workspace.getConfiguration('orcal.git');
+    const worktreeRoot = gitCfg.get<string>('worktreeRoot', '') ?? '';
+    const setupScript = gitCfg.get<string>('worktreeSetupScript', '') ?? '';
+    const copyFiles = gitCfg.get<string[]>('worktreeCopyFiles', ['.env', '.env.local']) ?? ['.env', '.env.local'];
+
+    const created = await createGitWorktree(
+      {
+        repoPath: folder.uri.fsPath,
+        branchName,
+        worktreeRoot,
+        copyFiles,
+      },
+      setupScript
+    );
+
+    const wtUri = vscode.Uri.file(created.worktreePath);
+    const existingFolders = vscode.workspace.workspaceFolders ?? [];
+    const alreadyInWs = existingFolders.some((f) => path.resolve(f.uri.fsPath) === path.resolve(created.worktreePath));
+    if (!alreadyInWs) {
+      vscode.workspace.updateWorkspaceFolders(existingFolders.length, 0, {
+        uri: wtUri,
+        name: `${folder.name} (${created.branch})`,
+      });
+    }
+
+    // Wait briefly for VS Code to register the newly added workspace folder
+    let wtFolder = projects.find(wtUri.toString());
+    for (let i = 0; i < 20 && !wtFolder; i++) {
+      await new Promise((r) => setTimeout(r, 50));
+      wtFolder = (vscode.workspace.workspaceFolders ?? []).find(
+        (f) => path.resolve(f.uri.fsPath) === path.resolve(created.worktreePath)
+      );
+    }
+
+    if (wtFolder) {
+      await projects.assignColors();
+      await branches.refresh(projects.folders);
+      await layout(() =>
+        select(wtFolder!, {
+          terminal: {
+            create: true,
+            ...(agentKind ? { agent: { kind: agentKind, resume: false } } : {}),
+            ...(created.setupScript ? { initialCommand: created.setupScript } : {}),
+          },
+        })
+      );
+      void refreshProjectGitMeta(wtFolder);
+    }
+    return created;
+  };
+
+  const readFocusOnRemoteInput = (): boolean =>
+    vscode.workspace.getConfiguration('orcal.remoteConnect').get<boolean>('focusTerminalOnInput', true) !== false;
+
+  const remoteLockStatus = vscode.window.createStatusBarItem('orcal.remoteControlStatus', vscode.StatusBarAlignment.Left, 24);
+  remoteLockStatus.name = 'Orcal Remote Control';
+  remoteLockStatus.command = 'orcal.connectRemote';
+  let lastRemoteControlledName: string | undefined;
+
+  const updateRemoteStatusBar = () => {
+    const info = remoteConnect.getSessionInfo();
+    if (!info.running) {
+      lastRemoteControlledName = undefined;
+      remoteLockStatus.hide();
+      return;
+    }
+    if (lastRemoteControlledName && info.allowInteraction) {
+      remoteLockStatus.text = `$(lock) Remote → ${lastRemoteControlledName}`;
+      remoteLockStatus.tooltip = `Web Remote Connect (${info.connectedClients} viewer(s)) — locked to ${lastRemoteControlledName}. Click to open Remote Connect.`;
+    } else {
+      remoteLockStatus.text = `$(radio-tower) Remote ${info.connectedClients > 0 ? `(${info.connectedClients})` : 'Live'}`;
+      remoteLockStatus.tooltip = 'Orcal Web Remote Connect is running. Click to view QR code or toggle Read-Only.';
+    }
+    remoteLockStatus.show();
+  };
+
+  const focusTerminalForRemote = async (projectId: string, terminalId: string, target: vscode.Terminal) => {
+    lastRemoteControlledName = target.name;
+    updateRemoteStatusBar();
+    if (!readFocusOnRemoteInput()) return;
+    const folder = projects.find(projectId);
+    if (folder) {
+      await layout(() => select(folder, { terminal: { sessionId: terminalId } }), false);
+    }
+    if (vscode.window.terminals.includes(target)) {
+      target.show(false);
+    }
+  };
+
+  const sendRemoteTextToTerminal = async (
+    target: vscode.Terminal,
+    projectId: string,
+    terminalId: string,
+    text: string,
+    submit: boolean
+  ) => {
+    const savedAgent = terminals.savedAgentForSession(projectId, terminalId);
+    const isAgentTui = Boolean(savedAgent?.wasRunning);
+    if (submit && text.length > 0 && isAgentTui) {
+      // Ink / ratatui TUIs (agy, claude, codex) use bracketed paste mode;
+      // sending text then CR after a short pause ensures reliable submission.
+      target.sendText(text, false);
+      await new Promise((r) => setTimeout(r, 70));
+      if (vscode.window.terminals.includes(target)) {
+        target.sendText('\r', false);
+      }
+    } else if (submit && text.length === 0) {
+      target.sendText('\r', false);
+    } else {
+      target.sendText(text, submit);
+    }
+  };
+
+  let transcriptSyncInFlight = false;
+  const lastTranscriptMtime = new Map<string, number>();
+
+  const syncAgentFallbackOutputs = async () => {
+    if (transcriptSyncInFlight || !remoteConnect.isRunning()) return;
+    const liveDetails = terminals.allLiveSessionDetails();
+    if (!liveDetails.length) return;
+    transcriptSyncInFlight = true;
+    try {
+      const useTmux = vscode.workspace.getConfiguration('orcal.terminal').get<boolean>('useTmuxPersistence', false) === true;
+      const now = Date.now();
+      for (const detail of liveDetails) {
+        if (useTmux) {
+          const captured = await captureTmuxPane(detail.id);
+          if (captured && captured.lines.length > 0) {
+            tracker.replaceLines(detail.id, detail.projectId, captured.lines, { cwd: detail.cwd });
+            continue;
+          }
+        }
+        if (!detail.agent) continue;
+        const folder = projects.find(detail.projectId);
+        const cwd = detail.cwd || (folder?.uri.scheme === 'file' ? folder.uri.fsPath : undefined);
+        if (!cwd) continue;
+
+        const existing = tracker.getOutput(detail.id);
+        const hasFreshPtyOutput =
+          existing &&
+          existing.lines.length > 0 &&
+          existing.lastOutputAt !== undefined &&
+          now - existing.lastOutputAt < 3000;
+        if (hasFreshPtyOutput && !lastTranscriptMtime.has(detail.id)) {
+          continue;
+        }
+
+        const savedAgent = terminals.savedAgentForSession(detail.projectId, detail.id);
+        const transcript = readLiveAgentTranscript({
+          kind: detail.agent,
+          cwd,
+          sessionId: savedAgent?.sessionId,
+        });
+        if (!transcript || transcript.lines.length === 0) continue;
+
+        const prevMtime = lastTranscriptMtime.get(detail.id) ?? 0;
+        const shouldApply =
+          !existing ||
+          existing.lines.length === 0 ||
+          transcript.updatedAtMs > prevMtime ||
+          (existing.lastOutputAt !== undefined && transcript.updatedAtMs > existing.lastOutputAt);
+
+        if (shouldApply) {
+          lastTranscriptMtime.set(detail.id, transcript.updatedAtMs);
+          tracker.replaceLines(detail.id, detail.projectId, transcript.lines, { cwd });
+        }
+      }
+    } finally {
+      transcriptSyncInFlight = false;
+    }
+  };
+
+  const remoteActionHandlers: RemoteActionHandlers = {
+    sendTerminalInput: async ({ projectId, terminalId, text, submit }) => {
+      const target = terminals.findLive(projectId, terminalId);
+      if (!target) {
+        return { ok: false, message: 'Terminal is closed or unavailable. Tap Reopen first.' };
+      }
+      await focusTerminalForRemote(projectId, terminalId, target);
+      const addNewLine = submit !== false;
+      if (addNewLine && text.trim()) {
+        if (terminals.noteCommandStarted(target, text)) {
+          view.refresh();
+        }
+      }
+      await sendRemoteTextToTerminal(target, projectId, terminalId, text, addNewLine);
+      scheduleAgentProbe();
+      setTimeout(() => { void syncAgentFallbackOutputs(); }, 800);
+      setTimeout(() => { void syncAgentFallbackOutputs(); }, 2500);
+      remoteConnect.scheduleBroadcast();
+      return { ok: true, terminalId };
+    },
+    sendTerminalKey: async ({ projectId, terminalId, key }) => {
+      const target = terminals.findLive(projectId, terminalId);
+      if (!target) {
+        return { ok: false, message: 'Terminal is closed or unavailable.' };
+      }
+      await focusTerminalForRemote(projectId, terminalId, target);
+      const seq = REMOTE_KEY_SEQUENCES[key];
+      target.sendText(seq, false);
+      scheduleAgentProbe();
+      setTimeout(() => { void syncAgentFallbackOutputs(); }, 700);
+      remoteConnect.scheduleBroadcast();
+      return { ok: true, terminalId };
+    },
+    createTerminal: async ({ projectId, agent, resume }) => {
+      const folder = projects.find(projectId);
+      if (!folder) {
+        return { ok: false, message: 'Project folder not found in workspace.' };
+      }
+      await layout(() => select(folder, {
+        terminal: agent
+          ? { create: true, agent: { kind: agent, resume: Boolean(resume) } }
+          : { create: true }
+      }));
+      const live = terminals.findLive(projectId);
+      const info = live ? terminals.sessionInfo(live) : undefined;
+      scheduleAgentProbe();
+      remoteConnect.scheduleBroadcast();
+      return { ok: true, terminalId: info?.sessionId };
+    },
+    focusTerminal: async ({ projectId, terminalId }) => {
+      const folder = projects.find(projectId);
+      if (!folder) {
+        return { ok: false, message: 'Project folder not found in workspace.' };
+      }
+      const session = terminals.list(projectId).find((s) => s.id === terminalId);
+      if (!session) {
+        return { ok: false, message: 'Terminal session not found.' };
+      }
+      await layout(() => select(folder, {
+        terminal: session.status === 'unavailable'
+          ? { sessionId: terminalId, reopen: true }
+          : { sessionId: terminalId }
+      }));
+      scheduleAgentProbe();
+      remoteConnect.scheduleBroadcast();
+      return { ok: true, terminalId };
+    },
+    resumeTerminalAgent: async ({ projectId, terminalId }) => {
+      const folder = projects.find(projectId);
+      if (!folder) {
+        return { ok: false, message: 'Project folder not found in workspace.' };
+      }
+      const session = terminals.list(projectId).find((s) => s.id === terminalId);
+      if (!session) {
+        return { ok: false, message: 'Terminal session not found.' };
+      }
+      let resumed = false;
+      await layout(async () => {
+        await select(folder, {
+          terminal: session.status === 'unavailable'
+            ? { sessionId: terminalId, reopen: true }
+            : { sessionId: terminalId }
+        });
+        resumed = await terminals.resumeSessionAgent(projectId, terminalId);
+      });
+      if (!resumed) {
+        return { ok: false, message: 'No saved AI agent session found for this terminal.' };
+      }
+      scheduleAgentProbe();
+      remoteConnect.scheduleBroadcast();
+      return { ok: true, terminalId };
+    },
+    switchProject: async ({ projectId }) => {
+      const folder = projects.find(projectId);
+      if (!folder) {
+        return { ok: false, message: 'Project folder not found in workspace.' };
+      }
+      await switchTo(folder, true);
+      remoteConnect.scheduleBroadcast();
+      return { ok: true };
+    },
+    uploadToTerminal: async ({ projectId, terminalId, fileName, mimeType, base64, prompt, submit }) => {
+      const target = terminals.findLive(projectId, terminalId);
+      if (!target) {
+        return { ok: false, message: 'Terminal is closed or unavailable.' };
+      }
+      const buf = Buffer.from(base64, 'base64');
+      if (buf.byteLength === 0 || buf.byteLength > 8 * 1024 * 1024) {
+        return { ok: false, message: 'Uploaded file must be between 1 byte and 8 MB.' };
+      }
+      await focusTerminalForRemote(projectId, terminalId, target);
+      const savedPath = await saveUploadedFileBuffer(buf, { fileName, mimeType });
+      const quoted = quotePathForShell(savedPath, target.state.shell);
+      const cleanPrompt = prompt?.trim();
+      const textToSend = cleanPrompt ? `${quoted} ${cleanPrompt}` : `${quoted} `;
+      await sendRemoteTextToTerminal(target, projectId, terminalId, textToSend, submit !== false && Boolean(cleanPrompt));
+      scheduleAgentProbe();
+      setTimeout(() => { void syncAgentFallbackOutputs(); }, 900);
+      remoteConnect.scheduleBroadcast();
+      return { ok: true, terminalId, savedPath };
+    },
+    sendDiffComment: async ({ projectId, terminalId, filePath, lineRange, comment, snippet }) => {
+      const target = terminals.findLive(projectId, terminalId);
+      if (!target) {
+        return { ok: false, message: 'Select an open terminal for this project first.' };
+      }
+      await focusTerminalForRemote(projectId, terminalId, target);
+      const formatted = formatDiffCommentForAgent({ filePath, lineRange, comment, snippet });
+      await sendRemoteTextToTerminal(target, projectId, terminalId, formatted, true);
+      scheduleAgentProbe();
+      setTimeout(() => { void syncAgentFallbackOutputs(); }, 900);
+      remoteConnect.scheduleBroadcast();
+      return { ok: true, terminalId };
+    },
+    getProjectDiff: async (projectId) => {
+      const folder = projects.find(projectId);
+      if (!folder || folder.uri.scheme !== 'file') {
+        throw new Error('Project folder not found.');
+      }
+      const summary = await getProjectDiffSummary(folder.uri.fsPath);
+      const prev = projectGitMeta.get(projectId);
+      projectGitMeta.set(projectId, {
+        changedFilesCount: summary.isGitRepo ? summary.files.length : 0,
+        isWorktree: prev?.isWorktree ?? false,
+      });
+      return summary;
+    },
+    getFileDiff: async (projectId, filePath) => {
+      const folder = projects.find(projectId);
+      if (!folder || folder.uri.scheme !== 'file') {
+        throw new Error('Project folder not found.');
+      }
+      return getFileDiffDetail(folder.uri.fsPath, filePath);
+    },
+    getProjectPr: async (projectId) => {
+      const folder = projects.find(projectId);
+      if (!folder || folder.uri.scheme !== 'file') {
+        throw new Error('Project folder not found.');
+      }
+      return getProjectPrStatus(folder.uri.fsPath);
+    },
+    commitChanges: async ({ projectId, message, push }) => {
+      const folder = projects.find(projectId);
+      if (!folder || folder.uri.scheme !== 'file') {
+        return { ok: false, message: 'Project folder not found.' };
+      }
+      try {
+        const res = await commitProjectChanges(folder.uri.fsPath, message, { stageAll: true, push });
+        void refreshProjectGitMeta(folder);
+        return { ok: true, message: res.pushed ? `${res.commitSummary} (pushed)` : res.commitSummary };
+      } catch (err) {
+        return { ok: false, message: err instanceof Error ? err.message : String(err) };
+      }
+    },
+    createPr: async ({ projectId, title, body, draft, base }) => {
+      const folder = projects.find(projectId);
+      if (!folder || folder.uri.scheme !== 'file') {
+        return { ok: false, message: 'Project folder not found.' };
+      }
+      try {
+        const res = await createProjectPr(folder.uri.fsPath, { title, body, draft, base });
+        return { ok: true, url: res.url, message: `Created PR: ${res.url}` };
+      } catch (err) {
+        return { ok: false, message: err instanceof Error ? err.message : String(err) };
+      }
+    },
+    sendPrFeedbackToTerminal: async ({ projectId, terminalId }) => {
+      const folder = projects.find(projectId);
+      if (!folder || folder.uri.scheme !== 'file') {
+        return { ok: false, message: 'Project folder not found.' };
+      }
+      const target = terminals.findLive(projectId, terminalId);
+      if (!target) {
+        return { ok: false, message: 'Terminal is closed or unavailable.' };
+      }
+      const pr = await getProjectPrStatus(folder.uri.fsPath);
+      const prompt = buildPrFeedbackPrompt(pr);
+      if (!prompt) {
+        return { ok: false, message: 'No failing CI checks or PR review comments found.' };
+      }
+      target.sendText(prompt, true);
+      scheduleAgentProbe();
+      remoteConnect.scheduleBroadcast();
+      return { ok: true, terminalId, message: 'Sent PR/CI feedback to terminal' };
+    },
+    createWorktree: async ({ projectId, branchName, agent }) => {
+      const folder = projects.find(projectId);
+      if (!folder || folder.uri.scheme !== 'file') {
+        return { ok: false, message: 'Project folder not found.' };
+      }
+      try {
+        const created = await createWorktreeForFolder(folder, branchName, agent);
+        return { ok: true, worktreePath: created.worktreePath, message: `Created worktree (${created.branch})` };
+      } catch (err) {
+        return { ok: false, message: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  };
+
   const remoteConnect = new RemoteConnectController(projects, terminals, branches, tracker, {
     storageDir: context.globalStorageUri.fsPath,
+    state: context.globalState,
+    actionHandlers: remoteActionHandlers,
+    getProjectMeta: (projectId) => projectGitMeta.get(projectId),
   });
   const readDropBehavior = (): TerminalDropBehavior => {
     const raw = vscode.workspace.getConfiguration('orcal.terminal').get<string>('dropBehavior', 'imagesAndExternal');
@@ -48,7 +529,8 @@ export function activate(context: vscode.ExtensionContext): void {
     terminals,
     branches,
     () => remoteConnect.isRunning(),
-    readDropBehavior
+    readDropBehavior,
+    (id) => projectGitMeta.get(id)
   );
   const files = new ProjectFiles(context.workspaceState, (root, uri, preview) => openProjectFile(root, uri, preview));
   const projectStatus = vscode.window.createStatusBarItem('orcal.activeProject', vscode.StatusBarAlignment.Left, 25);
@@ -98,9 +580,71 @@ export function activate(context: vscode.ExtensionContext): void {
     agentProbeTimer.unref?.();
   };
 
+  const evaluateAgentStates = () => {
+    const details = terminals.allLiveSessionDetails();
+    if (!details.length) return;
+    const alertMode = readAgentAlertMode();
+    const now = Date.now();
+    let anyChanged = false;
+
+    for (const detail of details) {
+      const output = tracker.getOutput(detail.id);
+      const prevState = terminals.getActivityState(detail.id)?.state;
+      const next = classifyAgentActivity({
+        hasAgent: Boolean(detail.agent),
+        agentRunning: Boolean(detail.agentRunning),
+        commandRunning: detail.status === 'running',
+        outputLines: output?.lines ?? [],
+        lastOutputAt: output?.lastOutputAt,
+        lastExitCode: output?.lastExitCode,
+        now,
+      });
+
+      if (terminals.setActivityState(detail.id, next)) {
+        anyChanged = true;
+        remoteConnect.notifyTerminalStatus({
+          projectId: detail.projectId,
+          terminalId: detail.id,
+          status: detail.status,
+          shell: detail.shell,
+          cwd: detail.cwd,
+          shellIntegrationActive: detail.shellIntegrationActive,
+          agent: detail.agent,
+          agentRunning: detail.agentRunning,
+          agentState: next.state,
+          agentStateReason: next.reason,
+          lastCommand: output?.lastCommand,
+          lastExitCode: output?.lastExitCode,
+        });
+
+        if (
+          detail.agent &&
+          shouldNotifyAgentTransition(prevState, next.state, alertMode, lastAgentNotified.get(detail.id), now)
+        ) {
+          lastAgentNotified.set(detail.id, now);
+          const agentLabel = getAgentDisplayName(detail.agent);
+          const msg = next.state === 'needs_input'
+            ? `${agentLabel} in "${detail.name}" needs your input${next.reason ? ` (${next.reason})` : ''}.`
+            : `${agentLabel} in "${detail.name}" finished its task.`;
+          void vscode.window.showInformationMessage(msg, 'Focus Terminal').then((choice) => {
+            if (choice === 'Focus Terminal') {
+              void vscode.commands.executeCommand('orcal.openTerminal', detail.projectId, detail.id);
+            }
+          });
+        }
+      }
+    }
+
+    if (anyChanged) {
+      view.refresh();
+    }
+  };
+
   const agentPollInterval = setInterval(() => {
     void pollAgentProcesses();
-  }, 4000);
+    evaluateAgentStates();
+    void syncAgentFallbackOutputs();
+  }, 2000);
   agentPollInterval.unref?.();
 
   const markIntentionalFileOpen = () => {
@@ -612,17 +1156,33 @@ export function activate(context: vscode.ExtensionContext): void {
     branches,
     terminals,
     remoteConnect,
-    tracker.onOutput((event) => remoteConnect.notifyTerminalOutput(event)),
-    remoteConnect.onDidChange(() => view.refresh()),
+    tracker.onOutput((event) => {
+      remoteConnect.notifyTerminalOutput(event);
+      evaluateAgentStates();
+    }),
+    remoteConnect.onDidChange(() => {
+      view.refresh();
+      updateRemoteStatusBar();
+      if (remoteConnect.isRunning()) {
+        void syncAgentFallbackOutputs();
+      }
+    }),
     terminals.onDidForgetSession((sessionId) => {
       tracker.deleteSession(sessionId);
+      lastAgentNotified.delete(sessionId);
+      lastTranscriptMtime.delete(sessionId);
       remoteConnect.scheduleBroadcast();
+    }),
+    vscode.workspace.onDidSaveTextDocument((doc) => {
+      const folder = vscode.workspace.getWorkspaceFolder(doc.uri);
+      if (folder) void refreshProjectGitMeta(folder);
     }),
     branches.onDidChange(() => {
       view.refresh();
       remoteConnect.scheduleBroadcast();
     }),
     projectStatus,
+    remoteLockStatus,
     {
       dispose: () => {
         clearTimeout(orderTimer);
@@ -927,21 +1487,307 @@ export function activate(context: vscode.ExtensionContext): void {
       await layout(() => select(folder, { terminal: { create: true, agent } }));
       scheduleAgentProbe();
     })),
+    vscode.commands.registerCommand('orcal.createWorktree', (id?: string) => run(async () => {
+      const folder = typeof id === 'string'
+        ? projects.find(id)
+        : (projects.find(projects.activeId) ?? await projects.pick('Choose a Git project for the new parallel worktree'));
+      if (!folder || folder.uri.scheme !== 'file') return;
+      const top = await getGitTopLevel(folder.uri.fsPath);
+      if (!top) {
+        void vscode.window.showWarningMessage(`${folder.name} is not a Git repository.`);
+        return;
+      }
+      const branchName = (await vscode.window.showInputBox({
+        title: `New Parallel Git Worktree · ${folder.name}`,
+        prompt: 'Enter a new or existing branch name (e.g. feat/auth-fix)',
+        placeHolder: 'feat/my-task',
+        validateInput: (val) => {
+          const t = val.trim();
+          if (!t) return 'Enter a branch name.';
+          if (/[\s~^:?*\[\\]/.test(t) || t.startsWith('-')) return 'Invalid Git branch name.';
+          return undefined;
+        }
+      }))?.trim();
+      if (!branchName) return;
+
+      const launchChoice = await vscode.window.showQuickPick([
+        { label: '$(terminal) Open Terminal Only', description: 'Run setup script if configured', agentKind: undefined as AgentKind | undefined },
+        { label: '$(hubot) Launch Claude Code in Worktree', description: 'claude', agentKind: 'claude' as AgentKind },
+        { label: '$(hubot) Launch Codex in Worktree', description: 'codex', agentKind: 'codex' as AgentKind },
+        { label: '$(hubot) Launch Antigravity (agy) in Worktree', description: 'agy', agentKind: 'agy' as AgentKind },
+      ], { title: `Worktree “${branchName}” — Launch Option` });
+      if (!launchChoice) return;
+
+      const created = await createWorktreeForFolder(folder, branchName, launchChoice.agentKind);
+      const copiedNote = created.copiedFiles.length ? ` (copied ${created.copiedFiles.join(', ')})` : '';
+      void vscode.window.showInformationMessage(`Created worktree "${created.branch}" at ${created.worktreePath}${copiedNote}.`);
+    })),
+    vscode.commands.registerCommand('orcal.removeWorktree', (id?: string) => run(async () => {
+      const folder = typeof id === 'string'
+        ? projects.find(id)
+        : (projects.find(projects.activeId) ?? await projects.pick('Choose a Git project to manage worktrees'));
+      if (!folder || folder.uri.scheme !== 'file') return;
+      const worktrees = (await listGitWorktrees(folder.uri.fsPath)).filter((w) => !w.isMain && !w.bare);
+      if (!worktrees.length) {
+        void vscode.window.showInformationMessage(`No secondary Git worktrees found for ${folder.name}.`);
+        return;
+      }
+      const picked = await vscode.window.showQuickPick(
+        worktrees.map((w) => ({
+          label: w.branch ?? path.basename(w.path),
+          description: w.path,
+          worktree: w,
+        })),
+        { title: 'Remove Git Worktree', placeHolder: 'Select a worktree to remove from disk and workspace' }
+      );
+      if (!picked) return;
+      const confirm = await vscode.window.showWarningMessage(
+        `Remove Git worktree "${picked.label}" at ${picked.worktree.path}?`,
+        { modal: true },
+        'Remove',
+        'Force Remove'
+      );
+      if (confirm !== 'Remove' && confirm !== 'Force Remove') return;
+
+      // Remove from VS Code workspace folders if present
+      const wsFolders = vscode.workspace.workspaceFolders ?? [];
+      const idx = wsFolders.findIndex((f) => path.resolve(f.uri.fsPath) === path.resolve(picked.worktree.path));
+      if (idx >= 0) {
+        vscode.workspace.updateWorkspaceFolders(idx, 1);
+      }
+      const mainRepo = (await listGitWorktrees(folder.uri.fsPath)).find((w) => w.isMain)?.path ?? folder.uri.fsPath;
+      await removeGitWorktree(mainRepo, picked.worktree.path, confirm === 'Force Remove');
+      void vscode.window.showInformationMessage(`Removed Git worktree "${picked.label}".`);
+    })),
+    vscode.commands.registerCommand('orcal.reviewProjectDiff', (id?: string) => run(async () => {
+      const folder = typeof id === 'string'
+        ? projects.find(id)
+        : (projects.find(projects.activeId) ?? await projects.pick('Choose a project to review changes'));
+      if (!folder || folder.uri.scheme !== 'file') return;
+      const summary = await getProjectDiffSummary(folder.uri.fsPath);
+      if (!summary.isGitRepo) {
+        void vscode.window.showInformationMessage(`${folder.name} is not a Git repository.`);
+        return;
+      }
+      if (!summary.files.length) {
+        void vscode.window.showInformationMessage(`No uncommitted changes in ${folder.name}.`);
+        return;
+      }
+      const picked = await vscode.window.showQuickPick(
+        summary.files.map((f) => ({
+          label: `${f.status}  ${f.path}`,
+          description: `+${f.insertions} -${f.deletions}${f.staged ? ' · staged' : ''}`,
+          file: f,
+        })),
+        {
+          title: `Changes in ${folder.name} (${summary.files.length} files, +${summary.totalInsertions} -${summary.totalDeletions})`,
+          placeHolder: 'Pick a changed file to inspect or send a review comment to your AI agent'
+        }
+      );
+      if (!picked) return;
+      const action = await vscode.window.showQuickPick([
+        { label: '$(diff) Open Diff in Editor', action: 'open' },
+        { label: '$(comment-discussion) Send Review Comment to AI Agent Terminal…', action: 'comment' },
+      ], { title: picked.file.path });
+      if (!action) return;
+
+      const fileUri = vscode.Uri.file(path.join(folder.uri.fsPath, picked.file.path));
+      if (action.action === 'open') {
+        markIntentionalFileOpen();
+        await vscode.commands.executeCommand('git.openChange', fileUri).then(undefined, () =>
+          vscode.commands.executeCommand('orcal.openFileInOrcalTab', fileUri)
+        );
+      } else {
+        const comment = (await vscode.window.showInputBox({
+          title: `Review Comment for ${picked.file.path}`,
+          prompt: 'Describe what the AI agent should fix or change in this file',
+          placeHolder: 'e.g. Handle empty array case and add unit test'
+        }))?.trim();
+        if (!comment) return;
+        const target = await resolveOrOpenTargetTerminal(folder.uri.toString());
+        if (!target) {
+          void vscode.window.showWarningMessage('Open a project terminal first.');
+          return;
+        }
+        const prompt = formatDiffCommentForAgent({ filePath: picked.file.path, comment });
+        target.show(false);
+        target.sendText(prompt, true);
+      }
+    })),
+    vscode.commands.registerCommand('orcal.sendDiffCommentToTerminal', () => run(async () => {
+      const editor = vscode.window.activeTextEditor;
+      if (!editor || editor.document.uri.scheme !== 'file') {
+        void vscode.window.showInformationMessage('Open a file or diff in the editor to send a review comment.');
+        return;
+      }
+      const folder = vscode.workspace.getWorkspaceFolder(editor.document.uri) ?? projects.find(projects.activeId);
+      const relPath = folder ? path.relative(folder.uri.fsPath, editor.document.uri.fsPath) : editor.document.uri.fsPath;
+      const sel = editor.selection;
+      const startLine = sel.start.line + 1;
+      const endLine = sel.end.line + 1;
+      const lineRange = sel.isEmpty ? `${startLine}` : (startLine === endLine ? `${startLine}` : `${startLine}-${endLine}`);
+      const snippet = sel.isEmpty
+        ? editor.document.lineAt(sel.start.line).text
+        : editor.document.getText(sel);
+
+      const comment = (await vscode.window.showInputBox({
+        title: `Send Review Comment · ${relPath}:${lineRange}`,
+        prompt: 'What should your AI agent change here?',
+        placeHolder: 'e.g. Refactor this branch to avoid race condition'
+      }))?.trim();
+      if (!comment) return;
+
+      const target = await resolveOrOpenTargetTerminal(folder?.uri.toString());
+      if (!target) {
+        void vscode.window.showWarningMessage('Open a project terminal first.');
+        return;
+      }
+      const prompt = formatDiffCommentForAgent({ filePath: relPath, lineRange, comment, snippet });
+      target.show(false);
+      target.sendText(prompt, true);
+      vscode.window.setStatusBarMessage(`$(comment-discussion) Sent review comment (${relPath}:${lineRange}) to ${target.name}`, 3000);
+    })),
+    vscode.commands.registerCommand('orcal.gitCommitAndPr', (id?: string) => run(async () => {
+      const folder = typeof id === 'string'
+        ? projects.find(id)
+        : (projects.find(projects.activeId) ?? await projects.pick('Choose a project for Git Commit / PR'));
+      if (!folder || folder.uri.scheme !== 'file') return;
+
+      const [diff, pr] = await Promise.all([
+        getProjectDiffSummary(folder.uri.fsPath),
+        getProjectPrStatus(folder.uri.fsPath),
+      ]);
+      if (!diff.isGitRepo) {
+        void vscode.window.showWarningMessage(`${folder.name} is not a Git repository.`);
+        return;
+      }
+
+      const failingCount = pr.checks.filter((c) => c.status === 'fail').length;
+      const items: Array<vscode.QuickPickItem & { action: string }> = [
+        {
+          label: '$(git-commit) Commit All Changes…',
+          description: `${diff.files.length} changed file(s)`,
+          action: 'commit',
+        },
+        {
+          label: '$(cloud-upload) Commit & Push Branch…',
+          description: diff.branch ?? 'HEAD',
+          action: 'commitPush',
+        },
+        {
+          label: '$(repo-push) Push Current Branch',
+          description: diff.ahead > 0 ? `${diff.ahead} commit(s) ahead` : (diff.branch ?? ''),
+          action: 'push',
+        },
+      ];
+      if (pr.hasPr && pr.url) {
+        items.push({
+          label: `$(git-pull-request) Open PR #${pr.number ?? ''}: ${pr.title ?? ''}`,
+          description: `${pr.state ?? 'OPEN'} · ${pr.checks.length} checks (${failingCount} failing)`,
+          action: 'openPr',
+        });
+        if (failingCount > 0 || pr.comments.length > 0) {
+          items.push({
+            label: '$(hubot) Send Failing CI & PR Review Comments to AI Agent',
+            description: `${failingCount} failing check(s), ${pr.comments.length} comment(s)`,
+            action: 'fixCi',
+          });
+        }
+      } else {
+        items.push({
+          label: '$(git-pull-request-create) Create Pull Request (gh)…',
+          description: pr.ghAvailable ? (diff.branch ?? '') : 'Requires gh CLI',
+          action: 'createPr',
+        });
+      }
+
+      const choice = await vscode.window.showQuickPick(items, {
+        title: `Git & PR · ${folder.name}${diff.branch ? ` (${diff.branch})` : ''}`,
+      });
+      if (!choice) return;
+
+      if (choice.action === 'commit' || choice.action === 'commitPush') {
+        const message = (await vscode.window.showInputBox({
+          title: choice.action === 'commitPush' ? 'Commit & Push' : 'Commit All Changes',
+          prompt: 'Enter commit message',
+          placeHolder: 'feat: ...',
+          validateInput: (v) => (!v.trim() ? 'Enter a commit message.' : undefined),
+        }))?.trim();
+        if (!message) return;
+        const res = await commitProjectChanges(folder.uri.fsPath, message, {
+          stageAll: true,
+          push: choice.action === 'commitPush',
+        });
+        void refreshProjectGitMeta(folder);
+        void vscode.window.showInformationMessage(res.pushed ? `${res.commitSummary} — pushed!` : res.commitSummary);
+      } else if (choice.action === 'push') {
+        const out = await pushProjectBranch(folder.uri.fsPath);
+        void refreshProjectGitMeta(folder);
+        void vscode.window.showInformationMessage(out || 'Branch pushed.');
+      } else if (choice.action === 'openPr' && pr.url) {
+        await vscode.env.openExternal(vscode.Uri.parse(pr.url));
+      } else if (choice.action === 'createPr') {
+        if (!pr.ghAvailable) {
+          void vscode.window.showWarningMessage(pr.error || 'GitHub CLI (gh) is required. Install with: brew install gh');
+          return;
+        }
+        const title = (await vscode.window.showInputBox({
+          title: `Create Pull Request · ${folder.name}`,
+          prompt: 'Pull Request title',
+          value: diff.branch ?? '',
+          validateInput: (v) => (!v.trim() ? 'Enter a PR title.' : undefined),
+        }))?.trim();
+        if (!title) return;
+        const body = await vscode.window.showInputBox({
+          title: 'Pull Request Description (Optional)',
+          prompt: 'Summary of changes (leave empty to skip)',
+        });
+        const res = await createProjectPr(folder.uri.fsPath, { title, body: body ?? '' });
+        void vscode.window.showInformationMessage(`Created Pull Request: ${res.url}`, 'Open PR').then((btn) => {
+          if (btn === 'Open PR' && res.url.startsWith('http')) {
+            void vscode.env.openExternal(vscode.Uri.parse(res.url));
+          }
+        });
+      } else if (choice.action === 'fixCi') {
+        const prompt = buildPrFeedbackPrompt(pr);
+        if (!prompt) {
+          void vscode.window.showInformationMessage('No failing CI checks or PR review comments found.');
+          return;
+        }
+        const target = await resolveOrOpenTargetTerminal(folder.uri.toString());
+        if (!target) {
+          void vscode.window.showWarningMessage('Open a project terminal first.');
+          return;
+        }
+        target.show(false);
+        target.sendText(prompt, true);
+        vscode.window.setStatusBarMessage(`$(hubot) Sent PR/CI feedback to ${target.name}`, 3000);
+      }
+    })),
     projectCommand('orcal.revealProject', 'Reveal a project in Explorer', (folder) => projects.revealInExplorer(folder)),
     projectCommand('orcal.removeProject', 'Remove a project from this workspace', removeProject),
     vscode.commands.registerCommand('orcal.projectActions', (id: string) => run(async () => {
       const folder = projects.find(id);
       if (!folder) return;
+      const meta = projectGitMeta.get(id);
       const choice = await vscode.window.showQuickPick([
         { label: 'Hide from Orcal Projects', description: 'Keep the folder in the workspace', action: 'hide' },
         { label: 'Change Project Color…', action: 'color' },
         { label: projects.isPinned(id) ? 'Unpin Project' : 'Pin Project', action: 'pin' },
+        { label: 'New Parallel Git Worktree…', description: 'Isolated branch + setup script + agent', action: 'worktree' },
+        { label: 'Remove Git Worktree…', description: meta?.isWorktree ? 'Worktree folder' : undefined, action: 'removeWorktree' },
+        { label: 'Review Changes (Diff)…', description: meta?.changedFilesCount ? `${meta.changedFilesCount} changed` : undefined, action: 'diff' },
+        { label: 'Git Commit, PR & CI Status…', action: 'pr' },
         { label: 'Reveal in VS Code Explorer', action: 'reveal' },
         { label: 'Remove from Workspace…', description: 'Keep the files and running terminals', action: 'remove' }
       ], { title: folder.name, placeHolder: 'Choose a project action' });
       if (choice?.action === 'remove') await layout(() => removeProject(folder));
       if (choice?.action === 'color') await projects.chooseColor(folder);
       if (choice?.action === 'pin') await layout(() => projects.togglePin(id));
+      if (choice?.action === 'worktree') await vscode.commands.executeCommand('orcal.createWorktree', id);
+      if (choice?.action === 'removeWorktree') await vscode.commands.executeCommand('orcal.removeWorktree', id);
+      if (choice?.action === 'diff') await vscode.commands.executeCommand('orcal.reviewProjectDiff', id);
+      if (choice?.action === 'pr') await vscode.commands.executeCommand('orcal.gitCommitAndPr', id);
       if (choice?.action === 'reveal') await projects.revealInExplorer(folder);
       if (choice?.action === 'hide') {
         await layout(async () => {
@@ -975,6 +1821,9 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.workspace.onDidChangeConfiguration((event) => {
       if (event.affectsConfiguration('orcal.terminal')) {
         view.refresh();
+      }
+      if (event.affectsConfiguration('orcal.remoteConnect.allowInteraction')) {
+        remoteConnect.syncConfigFromSettings();
       }
     }),
     vscode.window.onDidOpenTerminal((terminal) => void run(async () => {
@@ -1017,9 +1866,12 @@ export function activate(context: vscode.ExtensionContext): void {
           lastCommand: output?.lastCommand,
           lastExitCode: event.exitCode,
         });
+        const folder = projects.find(info.projectId);
+        if (folder) void refreshProjectGitMeta(folder);
       } else {
         tracker.bufferPendingCommandEnd(terminal, event.exitCode, timestamp);
       }
+      evaluateAgentStates();
     }),
     vscode.window.onDidChangeActiveTerminal((terminal) => {
       if (!changingLayout) {
@@ -1167,6 +2019,7 @@ export function activate(context: vscode.ExtensionContext): void {
   void layout(async () => {
     await projects.assignColors();
     await branches.refresh(projects.folders);
+    void refreshProjectGitMeta();
     const folder = await projects.remember(vscode.window.activeTextEditor);
     if (folder && !context.workspaceState.get('orcal.activeProject')) {
       await projects.setActive(folder.uri.toString());
@@ -1195,6 +2048,9 @@ export function activate(context: vscode.ExtensionContext): void {
       view.refresh();
       remoteConnect.scheduleBroadcast();
       scheduleAgentProbe();
+    }
+    if (vscode.workspace.getConfiguration('orcal.remoteConnect').get<boolean>('autoStart', false) === true) {
+      void remoteConnect.startBackground();
     }
   });
 }

@@ -7,6 +7,7 @@ const { downloadAndUnzipVSCode, runTests } = require('@vscode/test-electron');
 const { runAll: runRemoteUnitTests } = require('./remote.unit.cjs');
 const { runAll: runDropUnitTests } = require('./drop.unit.cjs');
 const { runAll: runAgentUnitTests } = require('./agent.unit.cjs');
+const { runAll: runOrcaFeatureUnitTests } = require('./orcaFeatures.unit.cjs');
 
 function runRestartTest(executable, root, folders) {
   const profile = path.join(root, 'restart');
@@ -115,6 +116,7 @@ async function main() {
   await runRemoteUnitTests();
   await runDropUnitTests();
   await runAgentUnitTests();
+  await runOrcaFeatureUnitTests();
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'orcal-vscode-')));
   const userData = path.join(root, 'user-data');
   const folders = ['front end', 'dịch vụ', 'tools'];

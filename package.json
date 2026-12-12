@@ -2,7 +2,7 @@
   "name": "orcal-projects",
   "displayName": "Orcal Projects",
   "description": "Switch between local VS Code projects, their files, and native terminal tabs.",
-  "version": "0.8.14",
+  "version": "0.8.17",
   "publisher": "mhungo",
   "engines": {
     "vscode": "^1.106.0"
@@ -73,6 +73,26 @@
           "default": true,
           "description": "Automatically download and manage the cloudflared binary inside extension storage when Remote (Internet) mode is activated."
         },
+        "orcal.remoteConnect.allowInteraction": {
+          "type": "boolean",
+          "default": true,
+          "description": "Allow sending commands, control keys (Ctrl+C, Enter, arrows), and opening terminals from the authenticated Web Remote Connect page. Disable for strict read-only monitoring."
+        },
+        "orcal.remoteConnect.persistToken": {
+          "type": "boolean",
+          "default": true,
+          "description": "Persist the Web Remote Connect access token and LAN port across stop/start and VS Code restarts so your phone link stays valid until you click Regenerate Token."
+        },
+        "orcal.remoteConnect.focusTerminalOnInput": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically switch to and focus the target terminal in VS Code whenever a command or key is sent from Web Remote Connect."
+        },
+        "orcal.remoteConnect.autoStart": {
+          "type": "boolean",
+          "default": false,
+          "description": "Automatically start the Web Remote Connect server in the background when VS Code opens."
+        },
         "orcal.terminal.dropBehavior": {
           "type": "string",
           "enum": [
@@ -114,6 +134,42 @@
           "type": "boolean",
           "default": false,
           "description": "When enabled and tmux is installed on macOS/Linux, launch new Orcal project terminals inside persistent tmux sessions so running CLI agents survive full VS Code restarts without interruption."
+        },
+        "orcal.notifications.agentAlerts": {
+          "type": "string",
+          "enum": [
+            "needsInput",
+            "all",
+            "off"
+          ],
+          "enumDescriptions": [
+            "Notify in VS Code when an AI coding agent is waiting for confirmation or input.",
+            "Notify both when an AI coding agent needs input and when it finishes a task.",
+            "Disable desktop notifications for AI coding agent state changes."
+          ],
+          "default": "needsInput",
+          "description": "Controls VS Code notifications when an AI agent (claude, codex, agy) needs user input or finishes a task."
+        },
+        "orcal.git.worktreeRoot": {
+          "type": "string",
+          "default": "",
+          "description": "Optional base directory for parallel Git worktrees (relative to repo root or absolute). Empty defaults to ../<repo>-worktrees."
+        },
+        "orcal.git.worktreeSetupScript": {
+          "type": "string",
+          "default": "",
+          "description": "Optional shell command to run automatically in a new Git worktree terminal (e.g., npm ci). Falls back to .orcal/setup.sh if present in the repo."
+        },
+        "orcal.git.worktreeCopyFiles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            ".env",
+            ".env.local"
+          ],
+          "description": "Relative paths of untracked files to copy from the main repository into newly created Git worktrees."
         }
       }
     },
@@ -446,6 +502,36 @@
         "title": "Open File in Orcal Tab",
         "category": "Orcal",
         "icon": "$(go-to-file)"
+      },
+      {
+        "command": "orcal.createWorktree",
+        "title": "New Parallel Git Worktree…",
+        "category": "Orcal",
+        "icon": "$(git-branch)"
+      },
+      {
+        "command": "orcal.removeWorktree",
+        "title": "Remove Git Worktree…",
+        "category": "Orcal",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "orcal.reviewProjectDiff",
+        "title": "Review Project Changes (Diff)…",
+        "category": "Orcal",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "orcal.sendDiffCommentToTerminal",
+        "title": "Send Code Review Comment to AI Agent…",
+        "category": "Orcal",
+        "icon": "$(comment-discussion)"
+      },
+      {
+        "command": "orcal.gitCommitAndPr",
+        "title": "Git Commit, PR & CI Status…",
+        "category": "Orcal",
+        "icon": "$(git-pull-request)"
       }
     ],
     "keybindings": [
@@ -522,6 +608,21 @@
           "group": "2_view@3"
         },
         {
+          "command": "orcal.createWorktree",
+          "when": "view == orcal.projects && workbenchState != empty",
+          "group": "3_git@1"
+        },
+        {
+          "command": "orcal.reviewProjectDiff",
+          "when": "view == orcal.projects && workbenchState != empty",
+          "group": "3_git@2"
+        },
+        {
+          "command": "orcal.gitCommitAndPr",
+          "when": "view == orcal.projects && workbenchState != empty",
+          "group": "3_git@3"
+        },
+        {
           "command": "orcal.findProjectFile",
           "when": "view == orcal.projectFiles",
           "group": "navigation@1"
@@ -592,6 +693,13 @@
         {
           "command": "orcal.openFileInOrcalTab",
           "group": "7_modification@2"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "orcal.sendDiffCommentToTerminal",
+          "when": "editorTextFocus",
+          "group": "navigation@90"
         }
       ],
       "commandPalette": [

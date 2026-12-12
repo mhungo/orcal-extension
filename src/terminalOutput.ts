@@ -7,6 +7,202 @@ import type {
 export const MAX_OUTPUT_LINES = 500;
 export const MAX_OUTPUT_CHARS = 200_000;
 const MAX_PENDING_OPS_PER_TERMINAL = 5_000;
+const VT_COLS = 120;
+const VT_ROWS = 40;
+
+const TUI_SEQUENCE_RE = /(?:\x1b\[|\x9b)(?:\?(?:1049|1047|47)[hl]|\d*;\d*[Hf]|[1-9]\d*[AB]|2J)/;
+
+/**
+ * Lightweight 2D VT100/ANSI screen emulator used when full-screen TUI agents
+ * (`agy`, `claude`, `codex`) emit alternate-screen or 2D cursor-positioning escapes.
+ */
+export class VirtualTerminalScreen {
+  private readonly cols: number;
+  private readonly rows: number;
+  private grid: string[][];
+  private row = 0;
+  private col = 0;
+  private escBuf = '';
+
+  constructor(cols = VT_COLS, rows = VT_ROWS) {
+    this.cols = cols;
+    this.rows = rows;
+    this.grid = Array.from({ length: rows }, () => Array(cols).fill(' '));
+  }
+
+  clear(): void {
+    for (let r = 0; r < this.rows; r++) {
+      this.grid[r].fill(' ');
+    }
+    this.row = 0;
+    this.col = 0;
+  }
+
+  write(chunk: string): void {
+    const data = this.escBuf + chunk;
+    this.escBuf = '';
+    let i = 0;
+    while (i < data.length) {
+      const ch = data[i];
+      if (ch === '\x1b') {
+        if (i + 1 >= data.length) {
+          this.escBuf = data.slice(i);
+          return;
+        }
+        const next = data[i + 1];
+        if (next === '[') {
+          let j = i + 2;
+          while (j < data.length && (data.charCodeAt(j) < 0x40 || data.charCodeAt(j) > 0x7e)) {
+            j++;
+          }
+          if (j >= data.length) {
+            if (data.length - i < 64) this.escBuf = data.slice(i);
+            return;
+          }
+          this.handleCsi(data.slice(i + 2, j), data[j]);
+          i = j + 1;
+          continue;
+        }
+        if (next === ']') {
+          // OSC: terminate on BEL or ST (ESC \)
+          let j = i + 2;
+          while (j < data.length && data[j] !== '\x07' && !(data[j] === '\x1b' && data[j + 1] === '\\')) {
+            j++;
+          }
+          if (j >= data.length) {
+            if (data.length - i < 256) this.escBuf = data.slice(i);
+            return;
+          }
+          i = data[j] === '\x07' ? j + 1 : j + 2;
+          continue;
+        }
+        if (next === 'P' || next === 'X' || next === '^' || next === '_') {
+          const st = data.indexOf('\x1b\\', i + 2);
+          if (st === -1) return;
+          i = st + 2;
+          continue;
+        }
+        // 2-byte or nF escape (e.g. ESC ( B)
+        i += next >= ' ' && next <= '/' ? 3 : 2;
+        continue;
+      }
+
+      if (ch === '\r') {
+        this.col = 0;
+      } else if (ch === '\n') {
+        this.lineFeed();
+      } else if (ch === '\x08') {
+        if (this.col > 0) this.col--;
+      } else if (ch === '\t') {
+        const nextStop = Math.min(this.cols - 1, (Math.floor(this.col / 8) + 1) * 8);
+        this.col = nextStop;
+      } else if (ch.charCodeAt(0) >= 0x20 && ch.charCodeAt(0) !== 0x7f) {
+        if (this.col >= this.cols) {
+          this.col = 0;
+          this.lineFeed();
+        }
+        this.grid[this.row][this.col] = ch;
+        this.col++;
+      }
+      i++;
+    }
+  }
+
+  getLines(): string[] {
+    const lines = this.grid.map((cells) => cells.join('').replace(/\s+$/, ''));
+    let lastNonEmpty = lines.length - 1;
+    while (lastNonEmpty >= 0 && lines[lastNonEmpty] === '') {
+      lastNonEmpty--;
+    }
+    if (lastNonEmpty < 0) return [];
+    let firstNonEmpty = 0;
+    while (firstNonEmpty < lastNonEmpty && lines[firstNonEmpty] === '') {
+      firstNonEmpty++;
+    }
+    return lines.slice(firstNonEmpty, lastNonEmpty + 1);
+  }
+
+  private lineFeed(): void {
+    if (this.row + 1 < this.rows) {
+      this.row++;
+    } else {
+      this.grid.shift();
+      this.grid.push(Array(this.cols).fill(' '));
+    }
+  }
+
+  private handleCsi(paramsRaw: string, finalByte: string): void {
+    if (paramsRaw.startsWith('?')) {
+      const code = paramsRaw.slice(1);
+      if ((code === '1049' || code === '1047' || code === '47') && (finalByte === 'h' || finalByte === 'l')) {
+        this.clear();
+      }
+      return;
+    }
+    const nums = paramsRaw
+      .split(';')
+      .map((p) => (p === '' ? 0 : Number.parseInt(p, 10) || 0));
+    const n1 = nums[0] || 1;
+    const n2 = nums[1] || 1;
+
+    switch (finalByte) {
+      case 'H':
+      case 'f':
+        this.row = Math.max(0, Math.min(this.rows - 1, n1 - 1));
+        this.col = Math.max(0, Math.min(this.cols - 1, n2 - 1));
+        break;
+      case 'A':
+        this.row = Math.max(0, this.row - n1);
+        break;
+      case 'B':
+        this.row = Math.min(this.rows - 1, this.row + n1);
+        break;
+      case 'C':
+        this.col = Math.min(this.cols - 1, this.col + n1);
+        break;
+      case 'D':
+        this.col = Math.max(0, this.col - n1);
+        break;
+      case 'E':
+        this.row = Math.min(this.rows - 1, this.row + n1);
+        this.col = 0;
+        break;
+      case 'F':
+        this.row = Math.max(0, this.row - n1);
+        this.col = 0;
+        break;
+      case 'G':
+        this.col = Math.max(0, Math.min(this.cols - 1, n1 - 1));
+        break;
+      case 'J': {
+        const mode = nums[0] || 0;
+        if (mode === 2 || mode === 3) {
+          this.clear();
+        } else if (mode === 0) {
+          for (let c = this.col; c < this.cols; c++) this.grid[this.row][c] = ' ';
+          for (let r = this.row + 1; r < this.rows; r++) this.grid[r].fill(' ');
+        } else if (mode === 1) {
+          for (let r = 0; r < this.row; r++) this.grid[r].fill(' ');
+          for (let c = 0; c <= this.col; c++) this.grid[this.row][c] = ' ';
+        }
+        break;
+      }
+      case 'K': {
+        const mode = nums[0] || 0;
+        if (mode === 0) {
+          for (let c = this.col; c < this.cols; c++) this.grid[this.row][c] = ' ';
+        } else if (mode === 1) {
+          for (let c = 0; c <= this.col; c++) this.grid[this.row][c] = ' ';
+        } else if (mode === 2) {
+          this.grid[this.row].fill(' ');
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+}
 
 export type TerminalOutputListener = (event: TerminalOutputEvent) => void;
 
@@ -18,11 +214,13 @@ interface SessionBuffer {
   charCount: number;
   hasOpenLine: boolean;
   pendingCr: boolean;
+  screen?: VirtualTerminalScreen;
   cwd?: string;
   lastCommand?: string;
   lastExitCode?: number;
   startedAt?: string;
   endedAt?: string;
+  lastOutputAt?: number;
 }
 
 type PendingOperation =
@@ -32,16 +230,26 @@ type PendingOperation =
 
 /**
  * Strips ANSI/VT escape sequences and non-printable C0 control characters
- * while preserving `\n`, `\r`, and `\t`.
+ * while preserving readable spacing (`\t`, cursor-forward CSI `C`, cursor
+ * row moves, and `\x08` backspace semantics) for clean mobile rendering.
  */
 export function sanitizeTerminalOutput(rawText: string): string {
   if (!rawText) return '';
-  return rawText
+  let text = rawText
     // OSC: ESC ] ... (BEL or ST)
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
     // DCS / SOS / PM / APC: ESC [PX^_] ... ST
     .replace(/\x1b[PX^_][^\x1b]*\x1b\\/g, '')
-    // CSI: ESC [ ... final byte (and 8-bit CSI 0x9b)
+    // CSI cursor forward (ESC [ n C): preserve readable spacing used by TUIs (Claude/Codex/Agy)
+    .replace(/(?:\x1b\[|\x9b)(\d*)C/g, (_match, countStr: string) => {
+      const n = countStr ? Math.min(8, Math.max(1, Number(countStr))) : 1;
+      return ' '.repeat(n);
+    })
+    // CSI cursor next line (ESC [ n E): emit newline so TUI rows don't glue together
+    .replace(/(?:\x1b\[|\x9b)\d*E/g, '\n')
+    // CSI erase entire line (ESC [ 2 K) or erase from cursor to start (ESC [ 1 K): treat as CR overwrite
+    .replace(/(?:\x1b\[|\x9b)[12]K/g, '\r')
+    // All remaining CSI sequences: ESC [ ... final byte (and 8-bit CSI 0x9b)
     .replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g, '')
     // nF ESC sequences (e.g. ESC ( B)
     .replace(/\x1b[ -/]+[@-~]/g, '')
@@ -51,6 +259,8 @@ export function sanitizeTerminalOutput(rawText: string): string {
     .replace(/\x1b/g, '')
     // C0 control chars except \t (0x09), \n (0x0a), \r (0x0d), plus DEL (0x7f)
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '');
+
+  return text;
 }
 
 export function truncateLineTail(line: string, maxChars: number = MAX_OUTPUT_CHARS): string {
@@ -94,11 +304,13 @@ export class TerminalOutputTracker {
     const session = this.getOrCreateSession(sessionId, projectId);
     session.hasOpenLine = false;
     session.pendingCr = false;
+    session.screen = undefined;
     if (meta.command !== undefined) session.lastCommand = meta.command;
     if (meta.cwd !== undefined) session.cwd = meta.cwd;
     session.startedAt = meta.timestamp ?? new Date().toISOString();
     session.endedAt = undefined;
     session.lastExitCode = undefined;
+    session.lastOutputAt = Date.now();
   }
 
   markCommandEnd(
@@ -110,6 +322,7 @@ export class TerminalOutputTracker {
     const session = this.getOrCreateSession(sessionId, projectId);
     session.hasOpenLine = false;
     session.pendingCr = false;
+    session.screen = undefined;
     if (exitCode !== undefined) session.lastExitCode = exitCode;
     session.endedAt = timestamp ?? new Date().toISOString();
   }
@@ -123,6 +336,42 @@ export class TerminalOutputTracker {
     const session = this.getOrCreateSession(sessionId, projectId);
     if (meta?.cwd !== undefined) session.cwd = meta.cwd;
     if (meta?.command !== undefined) session.lastCommand = meta.command;
+
+    // Engage 2D VT100 screen mode automatically for full-screen TUIs (agy, claude, codex)
+    if (!session.screen && TUI_SEQUENCE_RE.test(rawText)) {
+      session.screen = new VirtualTerminalScreen();
+    }
+    if (session.screen) {
+      session.screen.write(rawText);
+      const nextLines = session.screen.getLines();
+      if (nextLines.length === 0) {
+        return undefined;
+      }
+      const same =
+        nextLines.length === session.lines.length &&
+        nextLines.every((line, idx) => line === session.lines[idx]);
+      if (same) {
+        return undefined;
+      }
+      session.lines = nextLines;
+      session.charCount = nextLines.reduce((sum, l) => sum + l.length, 0);
+      this.enforceRetention(session);
+      session.seq += 1;
+      session.lastOutputAt = Date.now();
+      const event: TerminalOutputEvent = {
+        projectId: session.projectId,
+        terminalId: session.sessionId,
+        seq: session.seq,
+        lines: [...session.lines],
+        replacedLastLine: false,
+        replaceAll: true,
+        timestamp: meta?.timestamp ?? new Date().toISOString(),
+      };
+      for (const listener of this.listeners) {
+        listener(event);
+      }
+      return event;
+    }
 
     let cleaned = sanitizeTerminalOutput(rawText);
     if (!cleaned) return undefined;
@@ -208,6 +457,7 @@ export class TerminalOutputTracker {
     const replacedLastLine = replacedFirstLine && survivingEventCount === eventLines.length;
 
     session.seq += 1;
+    session.lastOutputAt = Date.now();
     const event: TerminalOutputEvent = {
       projectId: session.projectId,
       terminalId: session.sessionId,
@@ -221,6 +471,49 @@ export class TerminalOutputTracker {
       listener(event);
     }
 
+    return event;
+  }
+
+  /**
+   * Replaces a session's output buffer with clean fallback lines (e.g. live
+   * transcript tailing for `agy`/`codex`/`claude` or `tmux capture-pane`),
+   * emitting an SSE `replaceAll` update only if content actually changed.
+   */
+  replaceLines(
+    sessionId: string,
+    projectId: string,
+    nextLines: readonly string[],
+    meta?: TerminalOutputMeta
+  ): TerminalOutputEvent | undefined {
+    const cleanLines = nextLines.slice(-MAX_OUTPUT_LINES);
+    if (cleanLines.length === 0) return undefined;
+    const session = this.getOrCreateSession(sessionId, projectId);
+    if (meta?.cwd !== undefined) session.cwd = meta.cwd;
+    if (meta?.command !== undefined) session.lastCommand = meta.command;
+    const same =
+      cleanLines.length === session.lines.length &&
+      cleanLines.every((line, idx) => line === session.lines[idx]);
+    if (same) return undefined;
+
+    session.lines = [...cleanLines];
+    session.charCount = session.lines.reduce((sum, l) => sum + l.length, 0);
+    session.hasOpenLine = false;
+    session.pendingCr = false;
+    this.enforceRetention(session);
+    session.seq += 1;
+    session.lastOutputAt = Date.now();
+    const event: TerminalOutputEvent = {
+      projectId: session.projectId,
+      terminalId: session.sessionId,
+      seq: session.seq,
+      lines: [...session.lines],
+      replacedLastLine: false,
+      replaceAll: true,
+      timestamp: meta?.timestamp ?? new Date().toISOString(),
+    };
+    for (const listener of this.listeners) {
+      listener(event);
+    }
     return event;
   }
 
@@ -238,6 +531,7 @@ export class TerminalOutputTracker {
       lastExitCode: session.lastExitCode,
       startedAt: session.startedAt,
       endedAt: session.endedAt,
+      lastOutputAt: session.lastOutputAt,
     };
   }
 

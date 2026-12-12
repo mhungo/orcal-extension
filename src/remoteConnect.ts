@@ -12,6 +12,7 @@ import {
   type TunnelManagerDependencies,
 } from './remoteTunnel';
 import type {
+  RemoteActionHandlers,
   RemoteConnectMode,
   RemoteProjectView,
   RemoteSessionInfo,
@@ -26,6 +27,8 @@ import type { ProjectTerminals } from './terminals';
 import type { ProjectBranches } from './git';
 
 const SNAPSHOT_DEBOUNCE_MS = 50;
+const PERSISTED_TOKEN_KEY = 'orcal.remoteConnect.persistedToken';
+const PERSISTED_PORT_KEY = 'orcal.remoteConnect.persistedPort';
 
 interface RemoteConnectConfig {
   port: number;
@@ -35,15 +38,23 @@ interface RemoteConnectConfig {
   tunnelCommand: string;
   cloudflaredPath: string;
   autoInstallCloudflared: boolean;
+  allowInteraction: boolean;
+  persistToken: boolean;
 }
 
 export type RemoteConnectControllerOptions = TunnelManagerDependencies & {
   storageDir?: string;
+  state?: vscode.Memento;
+  actionHandlers?: RemoteActionHandlers;
+  getProjectMeta?: (projectId: string) => { changedFilesCount?: number; isWorktree?: boolean } | undefined;
 };
 
 export class RemoteConnectController implements vscode.Disposable {
   private readonly tunnelManager: TunnelManager;
   private readonly storageDir: string | undefined;
+  private readonly state: vscode.Memento | undefined;
+  private readonly actionHandlers: RemoteActionHandlers | undefined;
+  private readonly getProjectMeta: ((projectId: string) => { changedFilesCount?: number; isWorktree?: boolean } | undefined) | undefined;
   private readonly changed = new vscode.EventEmitter<RemoteSessionInfo>();
   readonly onDidChange = this.changed.event;
 
@@ -55,6 +66,7 @@ export class RemoteConnectController implements vscode.Disposable {
 
   private running = false;
   private mode: RemoteConnectMode = 'lan';
+  private allowInteraction = true;
   private port: number | undefined;
   private token: string | undefined;
   private lastToken: string | undefined;
@@ -72,6 +84,10 @@ export class RemoteConnectController implements vscode.Disposable {
     tunnelDeps: RemoteConnectControllerOptions = {}
   ) {
     this.storageDir = tunnelDeps.storageDir;
+    this.state = tunnelDeps.state;
+    this.actionHandlers = tunnelDeps.actionHandlers;
+    this.getProjectMeta = tunnelDeps.getProjectMeta;
+    this.allowInteraction = this.readConfig().allowInteraction;
     const storageDir = this.storageDir;
     this.tunnelManager = new TunnelManager({
       ...tunnelDeps,
@@ -155,6 +171,18 @@ export class RemoteConnectController implements vscode.Disposable {
     this.emitChange();
   }
 
+  async startBackground(): Promise<RemoteSessionInfo> {
+    if (this.disposed || this.running || this.startInFlight) {
+      return this.getSessionInfo();
+    }
+    this.startInFlight = this.startSessionInternal(undefined, false);
+    try {
+      return await this.startInFlight;
+    } finally {
+      this.startInFlight = undefined;
+    }
+  }
+
   async regenerateToken(): Promise<RemoteSessionInfo> {
     if (this.disposed || !this.running || !this.server) {
       return this.getSessionInfo();
@@ -163,6 +191,9 @@ export class RemoteConnectController implements vscode.Disposable {
     const nextToken = this.generateUniqueToken();
     this.token = nextToken;
     this.lastToken = nextToken;
+    if (this.readConfig().persistToken) {
+      await this.state?.update(PERSISTED_TOKEN_KEY, nextToken);
+    }
     this.server.setToken(nextToken);
     this.tunnelManager.setToken(nextToken);
 
@@ -225,12 +256,41 @@ export class RemoteConnectController implements vscode.Disposable {
     return this.getSessionInfo();
   }
 
+  async setAllowInteraction(enabled: boolean, persist = true): Promise<RemoteSessionInfo> {
+    if (this.disposed) {
+      return this.getSessionInfo();
+    }
+    this.allowInteraction = Boolean(enabled);
+    this.server?.setAllowInteraction(this.allowInteraction);
+    if (persist) {
+      const cfg = vscode.workspace.getConfiguration('orcal.remoteConnect');
+      await cfg.update('allowInteraction', this.allowInteraction, vscode.ConfigurationTarget.Global);
+    }
+    this.updatePanel();
+    this.scheduleBroadcast();
+    this.emitChange();
+    return this.getSessionInfo();
+  }
+
+  syncConfigFromSettings(): void {
+    if (this.disposed) return;
+    const next = this.readConfig().allowInteraction;
+    if (next !== this.allowInteraction) {
+      this.allowInteraction = next;
+      this.server?.setAllowInteraction(next);
+      this.updatePanel();
+      this.scheduleBroadcast();
+      this.emitChange();
+    }
+  }
+
   getSessionInfo(): RemoteSessionInfo {
     const tunnel = this.tunnelManager.getState();
     if (!this.running || this.port === undefined || !this.token) {
       return {
         running: false,
         mode: this.mode,
+        allowInteraction: this.allowInteraction,
         lanIps: [],
         tunnel,
         connectedClients: 0,
@@ -261,6 +321,8 @@ export class RemoteConnectController implements vscode.Disposable {
     return {
       running: true,
       mode: this.mode,
+      allowInteraction: this.allowInteraction,
+      tokenPersisted: this.readConfig().persistToken && Boolean(this.state),
       port: this.port,
       token: this.token,
       lanIps: lan.lanIps,
@@ -301,6 +363,8 @@ export class RemoteConnectController implements vscode.Disposable {
           shellIntegrationActive: detail.shellIntegrationActive,
           agent: detail.agent,
           agentRunning: detail.agentRunning,
+          agentState: detail.agentState,
+          agentStateReason: detail.agentStateReason,
           lastCommand: output?.lastCommand,
           lastExitCode: output?.lastExitCode,
           outputSeq: output?.seq ?? 0,
@@ -308,6 +372,7 @@ export class RemoteConnectController implements vscode.Disposable {
         };
       });
 
+      const meta = this.getProjectMeta?.(id);
       return {
         id,
         name: folder.name,
@@ -317,6 +382,8 @@ export class RemoteConnectController implements vscode.Disposable {
         pinned: this.projects.isPinned(id),
         active: id === activeProjectId,
         branch: this.branches.get(id),
+        changedFilesCount: meta?.changedFilesCount,
+        isWorktree: meta?.isWorktree,
         terminals,
       };
     });
@@ -324,7 +391,7 @@ export class RemoteConnectController implements vscode.Disposable {
     return {
       version: 1,
       generatedAt: new Date().toISOString(),
-      readOnly: true,
+      readOnly: !this.allowInteraction || !vscode.workspace.isTrusted,
       workspaceTrusted: vscode.workspace.isTrusted,
       activeProjectId,
       hiddenActiveProject: hiddenActiveFolder
@@ -375,19 +442,56 @@ export class RemoteConnectController implements vscode.Disposable {
     });
   }
 
-  private async startSessionInternal(targetColumn?: vscode.ViewColumn): Promise<RemoteSessionInfo> {
+  private async startSessionInternal(targetColumn?: vscode.ViewColumn, revealPanel = true): Promise<RemoteSessionInfo> {
     const config = this.readConfig();
-    const token = this.generateUniqueToken();
+    const savedToken = config.persistToken ? this.state?.get<string>(PERSISTED_TOKEN_KEY) : undefined;
+    const token =
+      typeof savedToken === 'string' && savedToken.trim().length >= 16
+        ? savedToken.trim()
+        : this.generateUniqueToken();
+    if (config.persistToken && token !== savedToken) {
+      await this.state?.update(PERSISTED_TOKEN_KEY, token);
+    }
+    this.allowInteraction = config.allowInteraction;
 
-    const server = new RemoteServer({
+    const savedPort = config.port === 0 && config.persistToken
+      ? this.state?.get<number>(PERSISTED_PORT_KEY)
+      : undefined;
+    const preferredPort =
+      config.port > 0
+        ? config.port
+        : (typeof savedPort === 'number' && Number.isInteger(savedPort) && savedPort >= 1024 && savedPort <= 65535
+            ? savedPort
+            : 0);
+
+    const createServer = (portToBind: number) => new RemoteServer({
       host: config.bindHost,
-      port: config.port,
+      port: portToBind,
       token,
+      allowInteraction: this.allowInteraction,
+      handlers: this.actionHandlers,
       initialSnapshot: this.buildSnapshot(),
       getSnapshot: () => this.buildSnapshot(),
     });
 
-    const boundPort = await server.start();
+    let server = createServer(preferredPort);
+    let boundPort: number;
+    try {
+      boundPort = await server.start();
+    } catch (err) {
+      // If the previously persisted port is busy, fall back cleanly to an ephemeral port.
+      if (config.port === 0 && preferredPort !== 0) {
+        server = createServer(0);
+        boundPort = await server.start();
+      } else {
+        throw err;
+      }
+    }
+
+    if (config.port === 0 && config.persistToken && boundPort !== savedPort) {
+      await this.state?.update(PERSISTED_PORT_KEY, boundPort);
+    }
+
     if (this.disposed) {
       await server.stop();
       return this.getSessionInfo();
@@ -408,7 +512,9 @@ export class RemoteConnectController implements vscode.Disposable {
       }
     });
 
-    this.revealOrCreatePanel(targetColumn);
+    if (revealPanel) {
+      this.revealOrCreatePanel(targetColumn);
+    }
     this.updatePanel();
     this.emitChange();
 
@@ -457,6 +563,8 @@ export class RemoteConnectController implements vscode.Disposable {
     const tunnelCommand = cfg.get<string>('tunnelCommand', '') ?? '';
     const cloudflaredPath = cfg.get<string>('cloudflaredPath', 'cloudflared') ?? 'cloudflared';
     const autoInstallCloudflared = cfg.get<boolean>('autoInstallCloudflared', true) !== false;
+    const allowInteraction = cfg.get<boolean>('allowInteraction', true) !== false;
+    const persistToken = cfg.get<boolean>('persistToken', true) !== false;
 
     return {
       port,
@@ -466,6 +574,8 @@ export class RemoteConnectController implements vscode.Disposable {
       tunnelCommand,
       cloudflaredPath,
       autoInstallCloudflared,
+      allowInteraction,
+      persistToken,
     };
   }
 
@@ -501,7 +611,7 @@ export class RemoteConnectController implements vscode.Disposable {
       'orcal.remoteConnect',
       'Orcal Remote Connect',
       column,
-      { enableScripts: true }
+      { enableScripts: true, retainContextWhenHidden: true }
     );
     this.panel = panel;
 
@@ -553,6 +663,9 @@ export class RemoteConnectController implements vscode.Disposable {
         if (msg.mode === 'lan' || msg.mode === 'remote') {
           await this.setMode(msg.mode);
         }
+        break;
+      case 'toggleInteraction':
+        await this.setAllowInteraction(!this.allowInteraction);
         break;
       case 'selectLanIp':
         if (typeof msg.ip === 'string') {
@@ -757,6 +870,13 @@ export class RemoteConnectController implements vscode.Disposable {
     .badge.muted {
       color: var(--vscode-descriptionForeground);
       background: transparent;
+    }
+    .badge-btn {
+      cursor: pointer;
+      transition: background-color 120ms ease, border-color 120ms ease;
+    }
+    .badge-btn:hover {
+      filter: brightness(1.08);
     }
     .mode-bar {
       display: flex;
@@ -983,12 +1103,12 @@ export class RemoteConnectController implements vscode.Disposable {
     <header class="header">
       <div class="title-group">
         <h1>Orcal Web Remote Connect</h1>
-        <p class="subtitle">Read-only mobile monitor for workspace projects and terminals</p>
+        <p id="panel-subtitle" class="subtitle">Monitor and interact with workspace projects and terminals from your phone</p>
       </div>
       <div class="header-meta">
         <span id="status-badge" class="badge muted">Stopped</span>
         <span id="clients-badge" class="badge muted">0 viewers</span>
-        <span class="badge muted">Read-Only</span>
+        <button id="interaction-toggle-btn" class="badge ok badge-btn" type="button" title="Toggle between Interactive control and Read-Only mode">Interactive</button>
       </div>
     </header>
 
@@ -1072,6 +1192,8 @@ export class RemoteConnectController implements vscode.Disposable {
       const vscode = acquireVsCodeApi();
       const statusBadge = document.getElementById('status-badge');
       const clientsBadge = document.getElementById('clients-badge');
+      const panelSubtitle = document.getElementById('panel-subtitle');
+      const interactionToggleBtn = document.getElementById('interaction-toggle-btn');
       const stoppedCard = document.getElementById('stopped-card');
       const activeArea = document.getElementById('active-area');
       const modeLanBtn = document.getElementById('mode-lan');
@@ -1142,6 +1264,13 @@ export class RemoteConnectController implements vscode.Disposable {
 
         const count = info.connectedClients || 0;
         clientsBadge.textContent = count === 1 ? '1 viewer' : count + ' viewers';
+
+        const interactive = info.allowInteraction !== false;
+        interactionToggleBtn.textContent = interactive ? 'Interactive' : 'Read-Only';
+        interactionToggleBtn.className = 'badge badge-btn ' + (interactive ? 'ok' : 'muted');
+        panelSubtitle.textContent = interactive
+          ? 'Monitor and control workspace projects and terminals from your phone'
+          : 'Read-only mobile monitor for workspace projects and terminals';
 
         stoppedCard.hidden = info.running;
         activeArea.hidden = !info.running;
@@ -1218,10 +1347,12 @@ export class RemoteConnectController implements vscode.Disposable {
             qrSection.hidden = false;
             qrWarning.hidden = true;
             renderQr(info.qrSvg);
+            const modeNote = info.allowInteraction !== false ? 'interactive' : 'read-only';
+            const tokenNote = info.tokenPersisted ? ' · Token & LAN port saved across restarts' : '';
             qrCaption.textContent =
               info.mode === 'lan'
-                ? 'Scan on the same Wi-Fi / LAN to monitor projects and terminals (read-only)'
-                : 'Scan from anywhere over Internet (' + info.tunnel.provider + ', read-only)';
+                ? 'Scan on the same Wi-Fi / LAN (' + modeNote + tokenNote + ')'
+                : 'Scan from anywhere over Internet (' + info.tunnel.provider + ', ' + modeNote + tokenNote + ')';
           } else {
             qrSection.hidden = true;
             qrWarning.hidden = !info.qrError;
@@ -1234,6 +1365,7 @@ export class RemoteConnectController implements vscode.Disposable {
 
       document.getElementById('start-btn').addEventListener('click', () => vscode.postMessage({ type: 'start' }));
       document.getElementById('stop-btn').addEventListener('click', () => vscode.postMessage({ type: 'stop' }));
+      interactionToggleBtn.addEventListener('click', () => vscode.postMessage({ type: 'toggleInteraction' }));
       modeLanBtn.addEventListener('click', () => vscode.postMessage({ type: 'setMode', mode: 'lan' }));
       modeRemoteBtn.addEventListener('click', () => vscode.postMessage({ type: 'setMode', mode: 'remote' }));
       lanIpSelect.addEventListener('change', () => vscode.postMessage({ type: 'selectLanIp', ip: lanIpSelect.value }));

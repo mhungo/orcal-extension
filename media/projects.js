@@ -44,6 +44,15 @@ dropModeBtn.addEventListener('click', () => vscode.postMessage({ type: 'configur
 document.getElementById('new-agent-terminal')?.addEventListener('click', () => {
   if (state.active) vscode.postMessage({ type: 'newAgentTerminal', id: state.active });
 });
+document.getElementById('btn-review-diff')?.addEventListener('click', () => {
+  if (state.active) vscode.postMessage({ type: 'reviewDiff', id: state.active });
+});
+document.getElementById('btn-git-pr')?.addEventListener('click', () => {
+  if (state.active) vscode.postMessage({ type: 'gitPr', id: state.active });
+});
+document.getElementById('btn-new-worktree')?.addEventListener('click', () => {
+  if (state.active) vscode.postMessage({ type: 'newWorktree', id: state.active });
+});
 document.getElementById('new-terminal').addEventListener('click', () => {
   if (state.active) vscode.postMessage({ type: 'newTerminal', id: state.active });
 });
@@ -65,6 +74,13 @@ window.addEventListener('message', ({ data }) => {
     if (terminalsChanged) renderTerminals();
     detail.hidden = !state.active;
     detail.dataset.projectColor = state.activeColor ?? '';
+    const activeProj = state.projects.find((p) => p.id === state.active);
+    const diffBtn = document.getElementById('btn-review-diff');
+    if (diffBtn) {
+      const n = activeProj?.changedFilesCount ?? 0;
+      diffBtn.textContent = n > 0 ? `Diff (${n})` : 'Diff';
+      diffBtn.classList.toggle('active', n > 0);
+    }
     document.getElementById('terminals-heading').textContent = state.activeName ? `Terminals · ${state.activeName}` : 'Terminals';
     showHidden.hidden = !state.hiddenCount;
     showHidden.textContent = state.hiddenCount ? `Show hidden projects (${state.hiddenCount})` : 'Show hidden projects';
@@ -124,6 +140,12 @@ function renderProject(project) {
   if (project.branch) {
     const branch = element('span', 'branch');
     branch.append(branchIcon(), element('span', 'branch-name', project.branch));
+    if (project.isWorktree) {
+      branch.append(element('span', 'wt-tag', 'WT'));
+    }
+    if (project.changedFilesCount > 0) {
+      branch.append(element('span', 'diff-tag', `±${project.changedFilesCount}`));
+    }
     details.append(branch);
   }
   details.append(element('span', project.disambiguation ? 'path disambiguation' : 'path', project.disambiguation ?? project.path));
@@ -170,6 +192,15 @@ function renderTerminals() {
         ? `${session.agent} session active`
         : `${session.agent} session saved (auto-resumable)`;
       button.append(badge);
+    }
+    if (!unavailable && session.agentState === 'needs_input') {
+      const alert = element('span', 'agent-state-pill state-input', '? Input');
+      alert.title = session.agentStateReason || 'Waiting for user input';
+      button.append(alert);
+    } else if (!unavailable && session.agent && session.agentState === 'done') {
+      const done = element('span', 'agent-state-pill state-done', 'Done');
+      done.title = session.agentStateReason || 'Task completed';
+      button.append(done);
     }
     if (session.status !== 'open') {
       button.append(element('span', `session-status ${session.status}`, unavailable ? 'Unavailable' : 'Running'));

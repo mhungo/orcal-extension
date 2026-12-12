@@ -2,7 +2,10 @@ import * as http from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { renderRemotePage } from './remotePage.js';
 import type {
+  RemoteActionHandlers,
+  RemoteActionResult,
   RemoteStateSnapshot,
+  RemoteTerminalKey,
   TerminalOutputEvent,
   TerminalStatusEvent,
 } from './remoteTypes.js';
@@ -11,6 +14,22 @@ export const MAX_SSE_CLIENTS = 20;
 const DEFAULT_KEEPALIVE_MS = 15_000;
 const MAX_CLIENT_LINES = 500;
 const MAX_CLIENT_CHARS = 200_000;
+const MAX_POST_BODY_BYTES = 64 * 1024;
+const MAX_UPLOAD_BODY_BYTES = 12 * 1024 * 1024;
+const MAX_INPUT_TEXT_CHARS = 16_384;
+
+const ALLOWED_TERMINAL_KEYS: ReadonlySet<RemoteTerminalKey> = new Set([
+  'ctrl+c',
+  'ctrl+d',
+  'ctrl+l',
+  'enter',
+  'esc',
+  'tab',
+  'up',
+  'down',
+  'y',
+  'n',
+]);
 
 export interface RemoteServerOptions {
   host?: string;
@@ -18,6 +37,8 @@ export interface RemoteServerOptions {
   token: string;
   initialSnapshot?: RemoteStateSnapshot;
   getSnapshot?: () => RemoteStateSnapshot;
+  allowInteraction?: boolean;
+  handlers?: RemoteActionHandlers;
   keepaliveIntervalMs?: number;
   maxSseClients?: number;
 }
@@ -83,6 +104,8 @@ export class RemoteServer {
   private token: string;
   private snapshot: RemoteStateSnapshot;
   private readonly getSnapshot?: () => RemoteStateSnapshot;
+  private allowInteraction: boolean;
+  private readonly handlers?: RemoteActionHandlers;
   private server: http.Server | undefined;
   private boundPort: number | undefined;
   private readonly sseClients = new Set<http.ServerResponse>();
@@ -94,9 +117,19 @@ export class RemoteServer {
     this.requestedPort = options.port ?? 0;
     this.token = options.token;
     this.getSnapshot = options.getSnapshot;
+    this.allowInteraction = Boolean(options.allowInteraction);
+    this.handlers = options.handlers;
     this.snapshot = options.initialSnapshot ?? options.getSnapshot?.() ?? defaultSnapshot();
     this.keepaliveIntervalMs = options.keepaliveIntervalMs ?? DEFAULT_KEEPALIVE_MS;
     this.maxSseClients = options.maxSseClients ?? MAX_SSE_CLIENTS;
+  }
+
+  setAllowInteraction(enabled: boolean): void {
+    this.allowInteraction = Boolean(enabled);
+  }
+
+  isInteractive(): boolean {
+    return this.allowInteraction && Boolean(this.handlers);
   }
 
   private currentSnapshot(): RemoteStateSnapshot {
@@ -278,19 +311,35 @@ export class RemoteServer {
       }
 
       const method = (req.method ?? 'GET').toUpperCase();
+      const pathname = parsedUrl.pathname;
+
+      if (method === 'POST') {
+        if (!this.allowInteraction || !this.handlers) {
+          res.setHeader('Allow', 'GET, HEAD');
+          this.sendJson(
+            res,
+            405,
+            { error: 'Read-only mode: write operations are disabled' },
+            false
+          );
+          return;
+        }
+        void this.handlePostRequest(req, res, pathname);
+        return;
+      }
+
       if (method !== 'GET' && method !== 'HEAD') {
-        res.setHeader('Allow', 'GET, HEAD');
+        res.setHeader('Allow', this.isInteractive() ? 'GET, HEAD, POST' : 'GET, HEAD');
         this.sendJson(
           res,
           405,
-          { error: 'Read-only mode: write operations are disabled' },
+          { error: 'Method Not Allowed' },
           false
         );
         return;
       }
 
       const isHead = method === 'HEAD';
-      const pathname = parsedUrl.pathname;
 
       if (pathname === '/') {
         const html = renderRemotePage();
@@ -304,6 +353,67 @@ export class RemoteServer {
 
       if (pathname === '/api/state') {
         this.sendJson(res, 200, this.currentSnapshot(), isHead);
+        return;
+      }
+
+      if (pathname === '/api/git/diff') {
+        const projectId = parsedUrl.searchParams.get('projectId') ?? '';
+        if (!this.handlers?.getProjectDiff) {
+          this.sendJson(res, 404, { error: 'Not Found' }, isHead);
+          return;
+        }
+        if (!projectId) {
+          this.sendJson(res, 400, { error: 'Missing projectId' }, isHead);
+          return;
+        }
+        void this.handlers.getProjectDiff(projectId)
+          .then((diff) => { if (!res.headersSent) this.sendJson(res, 200, diff, isHead); })
+          .catch((err) => {
+            if (!res.headersSent) {
+              this.sendJson(res, 400, { error: err instanceof Error ? err.message : 'Failed to load diff' }, isHead);
+            }
+          });
+        return;
+      }
+
+      if (pathname === '/api/git/file-diff') {
+        const projectId = parsedUrl.searchParams.get('projectId') ?? '';
+        const filePath = parsedUrl.searchParams.get('file') ?? '';
+        if (!this.handlers?.getFileDiff) {
+          this.sendJson(res, 404, { error: 'Not Found' }, isHead);
+          return;
+        }
+        if (!projectId || !filePath) {
+          this.sendJson(res, 400, { error: 'Missing projectId or file' }, isHead);
+          return;
+        }
+        void this.handlers.getFileDiff(projectId, filePath)
+          .then((detail) => { if (!res.headersSent) this.sendJson(res, 200, detail, isHead); })
+          .catch((err) => {
+            if (!res.headersSent) {
+              this.sendJson(res, 400, { error: err instanceof Error ? err.message : 'Failed to load file diff' }, isHead);
+            }
+          });
+        return;
+      }
+
+      if (pathname === '/api/git/pr') {
+        const projectId = parsedUrl.searchParams.get('projectId') ?? '';
+        if (!this.handlers?.getProjectPr) {
+          this.sendJson(res, 404, { error: 'Not Found' }, isHead);
+          return;
+        }
+        if (!projectId) {
+          this.sendJson(res, 400, { error: 'Missing projectId' }, isHead);
+          return;
+        }
+        void this.handlers.getProjectPr(projectId)
+          .then((pr) => { if (!res.headersSent) this.sendJson(res, 200, pr, isHead); })
+          .catch((err) => {
+            if (!res.headersSent) {
+              this.sendJson(res, 400, { error: err instanceof Error ? err.message : 'Failed to load PR status' }, isHead);
+            }
+          });
         return;
       }
 
@@ -334,6 +444,274 @@ export class RemoteServer {
       }
       if (!res.destroyed) {
         res.destroy();
+      }
+    }
+  }
+
+  private readJsonBody(req: http.IncomingMessage, maxBytes = MAX_POST_BODY_BYTES): Promise<Record<string, unknown>> {
+    return new Promise((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      let total = 0;
+      let done = false;
+
+      req.on('data', (chunk: Buffer) => {
+        if (done) return;
+        total += chunk.byteLength;
+        if (total > maxBytes) {
+          done = true;
+          reject(Object.assign(new Error('Request body too large'), { statusCode: 413 }));
+          return;
+        }
+        chunks.push(chunk);
+      });
+
+      req.on('end', () => {
+        if (done) return;
+        done = true;
+        try {
+          const raw = Buffer.concat(chunks).toString('utf8').trim();
+          const parsed = raw ? JSON.parse(raw) : {};
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            reject(Object.assign(new Error('Request body must be a JSON object'), { statusCode: 400 }));
+            return;
+          }
+          resolve(parsed as Record<string, unknown>);
+        } catch {
+          reject(Object.assign(new Error('Invalid JSON request body'), { statusCode: 400 }));
+        }
+      });
+
+      req.on('error', () => {
+        if (done) return;
+        done = true;
+        reject(Object.assign(new Error('Failed to read request body'), { statusCode: 400 }));
+      });
+    });
+  }
+
+  private async handlePostRequest(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    pathname: string
+  ): Promise<void> {
+    try {
+      const snap = this.currentSnapshot();
+      if (!snap.workspaceTrusted) {
+        this.sendJson(res, 403, { ok: false, error: 'Workspace is untrusted (Restricted Mode)' }, false);
+        return;
+      }
+      const handlers = this.handlers;
+      if (!handlers || !this.allowInteraction) {
+        res.setHeader('Allow', 'GET, HEAD');
+        this.sendJson(res, 405, { ok: false, error: 'Read-only mode: write operations are disabled' }, false);
+        return;
+      }
+
+      let body: Record<string, unknown>;
+      try {
+        const limit = pathname === '/api/terminal/upload' ? MAX_UPLOAD_BODY_BYTES : MAX_POST_BODY_BYTES;
+        body = await this.readJsonBody(req, limit);
+      } catch (err) {
+        const statusCode =
+          err && typeof err === 'object' && 'statusCode' in err && typeof err.statusCode === 'number'
+            ? err.statusCode
+            : 400;
+        const message = err instanceof Error ? err.message : 'Bad Request';
+        this.sendJson(res, statusCode, { ok: false, error: message }, false);
+        return;
+      }
+
+      const str = (key: string): string | undefined => {
+        const v = body[key];
+        return typeof v === 'string' && v.length > 0 ? v : undefined;
+      };
+
+      let result: RemoteActionResult;
+      if (pathname === '/api/terminal/input') {
+        if (!handlers.sendTerminalInput) {
+          this.sendJson(res, 404, { ok: false, error: 'Not Found' }, false);
+          return;
+        }
+        const projectId = str('projectId');
+        const terminalId = str('terminalId');
+        const text = typeof body.text === 'string' ? body.text : undefined;
+        const submit = typeof body.submit === 'boolean' ? body.submit : true;
+        if (!projectId || !terminalId || text === undefined || text.length > MAX_INPUT_TEXT_CHARS) {
+          this.sendJson(res, 400, { ok: false, error: 'Invalid projectId, terminalId, or text' }, false);
+          return;
+        }
+        result = await handlers.sendTerminalInput({ projectId, terminalId, text, submit });
+      } else if (pathname === '/api/terminal/key') {
+        if (!handlers.sendTerminalKey) {
+          this.sendJson(res, 404, { ok: false, error: 'Not Found' }, false);
+          return;
+        }
+        const projectId = str('projectId');
+        const terminalId = str('terminalId');
+        const key = str('key') as RemoteTerminalKey | undefined;
+        if (!projectId || !terminalId || !key || !ALLOWED_TERMINAL_KEYS.has(key)) {
+          this.sendJson(res, 400, { ok: false, error: 'Invalid projectId, terminalId, or key' }, false);
+          return;
+        }
+        result = await handlers.sendTerminalKey({ projectId, terminalId, key });
+      } else if (pathname === '/api/terminal/new') {
+        if (!handlers.createTerminal) {
+          this.sendJson(res, 404, { ok: false, error: 'Not Found' }, false);
+          return;
+        }
+        const projectId = str('projectId');
+        const rawAgent = body.agent;
+        const agent =
+          rawAgent === undefined || rawAgent === null || rawAgent === ''
+            ? undefined
+            : rawAgent === 'agy' || rawAgent === 'claude' || rawAgent === 'codex'
+              ? rawAgent
+              : null;
+        if (!projectId || agent === null) {
+          this.sendJson(res, 400, { ok: false, error: 'Invalid projectId or agent' }, false);
+          return;
+        }
+        const resume = body.resume === true;
+        result = await handlers.createTerminal({ projectId, agent, resume });
+      } else if (pathname === '/api/terminal/focus') {
+        if (!handlers.focusTerminal) {
+          this.sendJson(res, 404, { ok: false, error: 'Not Found' }, false);
+          return;
+        }
+        const projectId = str('projectId');
+        const terminalId = str('terminalId');
+        if (!projectId || !terminalId) {
+          this.sendJson(res, 400, { ok: false, error: 'Invalid projectId or terminalId' }, false);
+          return;
+        }
+        result = await handlers.focusTerminal({ projectId, terminalId });
+      } else if (pathname === '/api/terminal/resume') {
+        if (!handlers.resumeTerminalAgent) {
+          this.sendJson(res, 404, { ok: false, error: 'Not Found' }, false);
+          return;
+        }
+        const projectId = str('projectId');
+        const terminalId = str('terminalId');
+        if (!projectId || !terminalId) {
+          this.sendJson(res, 400, { ok: false, error: 'Invalid projectId or terminalId' }, false);
+          return;
+        }
+        result = await handlers.resumeTerminalAgent({ projectId, terminalId });
+      } else if (pathname === '/api/project/switch') {
+        if (!handlers.switchProject) {
+          this.sendJson(res, 404, { ok: false, error: 'Not Found' }, false);
+          return;
+        }
+        const projectId = str('projectId');
+        if (!projectId) {
+          this.sendJson(res, 400, { ok: false, error: 'Invalid projectId' }, false);
+          return;
+        }
+        result = await handlers.switchProject({ projectId });
+      } else if (pathname === '/api/terminal/upload') {
+        if (!handlers.uploadToTerminal) {
+          this.sendJson(res, 404, { ok: false, error: 'Not Found' }, false);
+          return;
+        }
+        const projectId = str('projectId');
+        const terminalId = str('terminalId');
+        const fileName = str('fileName') ?? 'upload.png';
+        const base64 = str('base64');
+        const mimeType = typeof body.mimeType === 'string' ? body.mimeType : undefined;
+        const prompt = typeof body.prompt === 'string' ? body.prompt.slice(0, MAX_INPUT_TEXT_CHARS) : undefined;
+        const submit = typeof body.submit === 'boolean' ? body.submit : true;
+        if (!projectId || !terminalId || !base64) {
+          this.sendJson(res, 400, { ok: false, error: 'Invalid upload payload' }, false);
+          return;
+        }
+        result = await handlers.uploadToTerminal({ projectId, terminalId, fileName, mimeType, base64, prompt, submit });
+      } else if (pathname === '/api/terminal/comment') {
+        if (!handlers.sendDiffComment) {
+          this.sendJson(res, 404, { ok: false, error: 'Not Found' }, false);
+          return;
+        }
+        const projectId = str('projectId');
+        const terminalId = str('terminalId');
+        const filePath = str('filePath');
+        const comment = str('comment');
+        const lineRange = typeof body.lineRange === 'string' ? body.lineRange : undefined;
+        const snippet = typeof body.snippet === 'string' ? body.snippet.slice(0, 2000) : undefined;
+        if (!projectId || !terminalId || !filePath || !comment) {
+          this.sendJson(res, 400, { ok: false, error: 'Invalid diff comment payload' }, false);
+          return;
+        }
+        result = await handlers.sendDiffComment({ projectId, terminalId, filePath, lineRange, comment, snippet });
+      } else if (pathname === '/api/git/commit') {
+        if (!handlers.commitChanges) {
+          this.sendJson(res, 404, { ok: false, error: 'Not Found' }, false);
+          return;
+        }
+        const projectId = str('projectId');
+        const message = str('message');
+        const push = body.push === true;
+        if (!projectId || !message) {
+          this.sendJson(res, 400, { ok: false, error: 'Invalid commit payload' }, false);
+          return;
+        }
+        result = await handlers.commitChanges({ projectId, message, push });
+      } else if (pathname === '/api/git/pr/create') {
+        if (!handlers.createPr) {
+          this.sendJson(res, 404, { ok: false, error: 'Not Found' }, false);
+          return;
+        }
+        const projectId = str('projectId');
+        const title = str('title');
+        const bodyText = typeof body.body === 'string' ? body.body : undefined;
+        const draft = body.draft === true;
+        const base = typeof body.base === 'string' ? body.base : undefined;
+        if (!projectId || !title) {
+          this.sendJson(res, 400, { ok: false, error: 'Invalid PR create payload' }, false);
+          return;
+        }
+        result = await handlers.createPr({ projectId, title, body: bodyText, draft, base });
+      } else if (pathname === '/api/git/pr/fix-ci') {
+        if (!handlers.sendPrFeedbackToTerminal) {
+          this.sendJson(res, 404, { ok: false, error: 'Not Found' }, false);
+          return;
+        }
+        const projectId = str('projectId');
+        const terminalId = str('terminalId');
+        if (!projectId || !terminalId) {
+          this.sendJson(res, 400, { ok: false, error: 'Invalid projectId or terminalId' }, false);
+          return;
+        }
+        result = await handlers.sendPrFeedbackToTerminal({ projectId, terminalId });
+      } else if (pathname === '/api/project/worktree') {
+        if (!handlers.createWorktree) {
+          this.sendJson(res, 404, { ok: false, error: 'Not Found' }, false);
+          return;
+        }
+        const projectId = str('projectId');
+        const branchName = str('branchName');
+        const rawAgent = body.agent;
+        const agent =
+          rawAgent === undefined || rawAgent === null || rawAgent === ''
+            ? undefined
+            : rawAgent === 'agy' || rawAgent === 'claude' || rawAgent === 'codex'
+              ? rawAgent
+              : null;
+        if (!projectId || !branchName || agent === null) {
+          this.sendJson(res, 400, { ok: false, error: 'Invalid worktree payload' }, false);
+          return;
+        }
+        result = await handlers.createWorktree({ projectId, branchName, agent });
+      } else {
+        this.sendJson(res, 404, { ok: false, error: 'Not Found' }, false);
+        return;
+      }
+
+      if (!res.headersSent) {
+        this.sendJson(res, result.ok ? 200 : 400, result, false);
+      }
+    } catch (err) {
+      if (!res.headersSent) {
+        const message = err instanceof Error ? err.message : 'Internal Server Error';
+        this.sendJson(res, 500, { ok: false, error: message }, false);
       }
     }
   }
@@ -477,7 +855,9 @@ export class RemoteServer {
       for (const terminal of project.terminals) {
         if (terminal.id !== event.terminalId) continue;
         if (event.seq <= terminal.outputSeq) return;
-        if (event.replacedLastLine && terminal.outputLines.length > 0 && event.lines.length > 0) {
+        if (event.replaceAll) {
+          terminal.outputLines = [...event.lines];
+        } else if (event.replacedLastLine && terminal.outputLines.length > 0 && event.lines.length > 0) {
           terminal.outputLines[terminal.outputLines.length - 1] = event.lines[0];
           if (event.lines.length > 1) {
             terminal.outputLines.push(...event.lines.slice(1));
@@ -516,6 +896,10 @@ export class RemoteServer {
         if (event.shell !== undefined) terminal.shell = event.shell;
         if (event.cwd !== undefined) terminal.cwd = event.cwd;
         terminal.shellIntegrationActive = event.shellIntegrationActive;
+        if (event.agent !== undefined) terminal.agent = event.agent;
+        if (event.agentRunning !== undefined) terminal.agentRunning = event.agentRunning;
+        if (event.agentState !== undefined) terminal.agentState = event.agentState;
+        if (event.agentStateReason !== undefined) terminal.agentStateReason = event.agentStateReason;
         if (event.lastCommand !== undefined) terminal.lastCommand = event.lastCommand;
         if (event.lastExitCode !== undefined) {
           terminal.lastExitCode = event.lastExitCode;

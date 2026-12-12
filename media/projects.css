@@ -126,6 +126,29 @@ button:focus-visible, input:focus-visible {
 }
 .branch svg { flex: 0 0 auto; width: 12px; height: 12px; opacity: 0.85; }
 .branch-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wt-tag, .diff-tag {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 0.82em;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.wt-tag {
+  background: color-mix(in srgb, var(--vscode-terminal-ansiBlue, #2563eb) 18%, transparent);
+  color: var(--vscode-terminal-ansiBlue, #60a5fa);
+}
+.diff-tag {
+  background: color-mix(in srgb, var(--vscode-terminal-ansiYellow, #d97706) 18%, transparent);
+  color: var(--vscode-terminal-ansiYellow, #f59e0b);
+}
+.git-quick-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 8px;
+  padding: 0 4px;
+}
 .path { margin-top: 2px; color: var(--vscode-descriptionForeground); font-size: 0.85em; }
 .compact .select { padding-block: 4px; }
 .compact .path:not(.disambiguation) { display: none; }
@@ -259,8 +282,27 @@ button:focus-visible, input:focus-visible {
 .agent-badge.agent-codex { color: var(--vscode-orcal-projectMint, var(--vscode-terminal-ansiGreen)); }
 .agent-badge.agent-agy { color: var(--vscode-orcal-projectViolet, var(--vscode-terminal-ansiMagenta)); }
 .agent-badge:not(.running) { opacity: 0.75; }
+.agent-state-pill {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 0.72em;
+  font-weight: 600;
+  line-height: 1.55;
+  white-space: nowrap;
+}
+.agent-state-pill.state-input {
+  color: var(--vscode-editorWarning-foreground, #d97706);
+  background: color-mix(in srgb, var(--vscode-editorWarning-foreground, #d97706) 18%, transparent);
+  border: 1px solid color-mix(in srgb, var(--vscode-editorWarning-foreground, #d97706) 45%, transparent);
+}
+.agent-state-pill.state-done {
+  color: var(--vscode-terminal-ansiGreen, #16a34a);
+  background: color-mix(in srgb, var(--vscode-terminal-ansiGreen, #16a34a) 14%, transparent);
+}
 .session-status { flex: none; margin-inline-start: auto; font-size: 0.8em; color: var(--vscode-descriptionForeground); }
-.agent-badge + .session-status { margin-inline-start: 0; }
+.agent-badge + .session-status,
+.agent-state-pill + .session-status { margin-inline-start: 0; }
 .session-status.running { color: var(--vscode-terminal-ansiGreen); }
 .terminal-item .terminal {
   flex: 0 0 23px;

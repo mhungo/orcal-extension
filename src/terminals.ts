@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import * as vscode from 'vscode';
 import { formatPathsForShell, quotePathForShell } from './terminalPath';
+import type { AgentActivityState, AgentStateSnapshot } from './agentState';
 import {
   buildAgentLaunchCommand,
   buildAgentResumeCommand,
@@ -49,6 +50,8 @@ interface TerminalSession {
   status: 'open' | 'running' | 'unavailable';
   agent?: AgentKind;
   agentRunning?: boolean;
+  agentState?: AgentActivityState;
+  agentStateReason?: string;
 }
 
 export interface TerminalSessionDetail {
@@ -63,6 +66,8 @@ export interface TerminalSessionDetail {
   shellIntegrationActive: boolean;
   agent?: AgentKind;
   agentRunning?: boolean;
+  agentState?: AgentActivityState;
+  agentStateReason?: string;
 }
 
 export interface TerminalOpenOptions {
@@ -70,6 +75,7 @@ export interface TerminalOpenOptions {
   sessionId?: string;
   reopen?: boolean;
   agent?: { kind: AgentKind; resume?: boolean };
+  initialCommand?: string;
 }
 
 export interface TerminalSessionInfo {
@@ -94,6 +100,7 @@ export class ProjectTerminals implements vscode.Disposable {
   private readonly revivedTabPositions = new Map<string, vscode.Terminal>();
   private readonly pendingAgentResumes = new Set<string>();
   private readonly agentEndTimers = new WeakMap<vscode.Terminal, ReturnType<typeof setTimeout>>();
+  private readonly activityStates = new Map<string, AgentStateSnapshot>();
   private readonly running = new WeakMap<vscode.Terminal, Set<vscode.TerminalShellExecution>>();
   private readonly namedAtCwd = new WeakMap<vscode.Terminal, string | undefined>();
 
@@ -144,7 +151,9 @@ export class ProjectTerminals implements vscode.Disposable {
       cwd: this.formatCwd(terminal.shellIntegration?.cwd),
       shellIntegrationActive: Boolean(terminal.shellIntegration),
       agent: record.agent?.kind,
-      agentRunning: Boolean(record.agent?.wasRunning)
+      agentRunning: Boolean(record.agent?.wasRunning),
+      agentState: this.activityStates.get(record.id)?.state,
+      agentStateReason: this.activityStates.get(record.id)?.reason
     }));
     const found = new Set(live.map(({ id }) => id));
     const unavailable: TerminalSessionDetail[] = this.records
@@ -188,7 +197,9 @@ export class ProjectTerminals implements vscode.Disposable {
       active: activeTerminal === terminal && activeLabel === terminal.name,
       status: this.running.get(terminal)?.size ? 'running' as const : 'open' as const,
       agent: record.agent?.kind,
-      agentRunning: Boolean(record.agent?.wasRunning)
+      agentRunning: Boolean(record.agent?.wasRunning),
+      agentState: this.activityStates.get(record.id)?.state,
+      agentStateReason: this.activityStates.get(record.id)?.reason
     }));
     const found = new Set(live.map(({ id }) => id));
     return [...live, ...this.records.filter(({ id, project: owner }) => owner === project && !found.has(id))
@@ -253,6 +264,7 @@ export class ProjectTerminals implements vscode.Disposable {
     const before = this.records.length;
     this.records = this.records.filter(({ project, id }) => project !== key || id !== sessionId);
     if (this.records.length !== before) {
+      this.activityStates.delete(sessionId);
       await this.state.update(stateKey, this.records);
       this.forgotten.fire(sessionId);
     }
@@ -565,6 +577,7 @@ export class ProjectTerminals implements vscode.Disposable {
     const before = this.records.length;
     this.records = this.records.filter(({ id }) => id !== record.id);
     if (this.records.length !== before) {
+      this.activityStates.delete(record.id);
       await this.state.update(stateKey, this.records);
       this.forgotten.fire(record.id);
     }
@@ -723,17 +736,68 @@ export class ProjectTerminals implements vscode.Disposable {
     if (!await this.waitFor(terminal, () => this.editorGroup(terminal) === group, 'open the editor tab')) return;
     terminal.show();
     await this.track(terminal);
-    await this.waitForInitialCwd(terminal);
+    await this.waitForInitialCwd(terminal, options.agent || options.initialCommand ? 2200 : 750);
     await this.refreshTitle(terminal);
     await this.syncTabLayout();
 
-    if (options.agent) {
+    if (options.initialCommand && options.agent) {
       const cmd = buildAgentLaunchCommand(options.agent.kind, Boolean(options.agent.resume));
-      terminal.sendText(cmd, true);
+      this.executeInTerminal(terminal, `${options.initialCommand} && ${cmd}`);
+    } else if (options.initialCommand) {
+      this.executeInTerminal(terminal, options.initialCommand);
+    } else if (options.agent) {
+      const cmd = buildAgentLaunchCommand(options.agent.kind, Boolean(options.agent.resume));
+      this.executeInTerminal(terminal, cmd);
     } else if (options.reopen && saved?.agent?.wasRunning && this.readAutoResumeMode() === 'auto') {
       const resumeCmd = buildAgentResumeCommand(saved.agent, terminal.state.shell);
-      terminal.sendText(resumeCmd, true);
+      this.executeInTerminal(terminal, resumeCmd);
     }
+  }
+
+  private executeInTerminal(terminal: vscode.Terminal, command: string): void {
+    if (terminal.shellIntegration) {
+      terminal.shellIntegration.executeCommand(command);
+    } else {
+      terminal.sendText(command, true);
+    }
+  }
+
+  getActivityState(sessionId: string): AgentStateSnapshot | undefined {
+    return this.activityStates.get(sessionId);
+  }
+
+  setActivityState(sessionId: string, next: AgentStateSnapshot): boolean {
+    const prev = this.activityStates.get(sessionId);
+    if (prev && prev.state === next.state && prev.reason === next.reason) {
+      return false;
+    }
+    this.activityStates.set(sessionId, next);
+    return true;
+  }
+
+  allLiveSessionDetails(): TerminalSessionDetail[] {
+    const result: TerminalSessionDetail[] = [];
+    for (const { record, terminal } of this.live()) {
+      const projectId = this.resolveProjectId(record.project);
+      if (!projectId) continue;
+      const activity = this.activityStates.get(record.id);
+      result.push({
+        id: record.id,
+        projectId,
+        name: terminal.name || record.name,
+        color: record.color,
+        active: vscode.window.activeTerminal === terminal,
+        status: this.running.get(terminal)?.size || record.agent?.wasRunning ? 'running' : 'open',
+        shell: terminal.state.shell,
+        cwd: this.formatCwd(terminal.shellIntegration?.cwd),
+        shellIntegrationActive: Boolean(terminal.shellIntegration),
+        agent: record.agent?.kind,
+        agentRunning: Boolean(record.agent?.wasRunning),
+        agentState: activity?.state,
+        agentStateReason: activity?.reason
+      });
+    }
+    return result;
   }
 
   private readAutoResumeMode(): AutoResumeMode {
@@ -894,7 +958,7 @@ export class ProjectTerminals implements vscode.Disposable {
     await this.saveRecords([updated]);
     this.rememberFocus(terminal);
     terminal.show(false);
-    terminal.sendText(cmd, true);
+    this.executeInTerminal(terminal, cmd);
     return true;
   }
 
@@ -923,7 +987,7 @@ export class ProjectTerminals implements vscode.Disposable {
     for (const { record, terminal } of targets) {
       if (!vscode.window.terminals.includes(terminal) || !record.agent) continue;
       const cmd = this.buildScopedResumeCommand(record, terminal, record.agent);
-      terminal.sendText(cmd, true);
+      this.executeInTerminal(terminal, cmd);
     }
     return targets.length;
   }
@@ -951,11 +1015,11 @@ export class ProjectTerminals implements vscode.Disposable {
     return `cd ${quotedDir} && ${resumeCmd}`;
   }
 
-  private async waitForInitialCwd(terminal: vscode.Terminal): Promise<void> {
+  private async waitForInitialCwd(terminal: vscode.Terminal, timeoutMs = 750): Promise<void> {
     if (!vscode.workspace.getConfiguration('terminal.integrated').get('shellIntegration.enabled')) return;
     // The first cwd report can arrive after the PID and change how VS Code
     // serializes the editor's title.
-    await this.waitFor(terminal, () => !!terminal.shellIntegration?.cwd, 'detect shell integration', false, 750)
+    await this.waitFor(terminal, () => !!terminal.shellIntegration?.cwd, 'detect shell integration', false, timeoutMs)
       .catch(() => false);
   }
 

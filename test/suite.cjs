@@ -801,6 +801,7 @@ async function remoteConnectTest() {
 
   const remoteConfig = vscode.workspace.getConfiguration('orcal.remoteConnect');
   const prevPublicUrl = remoteConfig.inspect('publicUrl')?.globalValue;
+  const prevAllowInteraction = remoteConfig.inspect('allowInteraction')?.globalValue;
   let mobileSession;
   let sseClient;
 
@@ -841,18 +842,19 @@ async function remoteConnectTest() {
     const localBase = `http://127.0.0.1:${port}`;
     const localUrl = `${localBase}/?token=${encodeURIComponent(token)}`;
 
-    // 3. HTTP Auth & Read-Only Enforcement
+    // 3. HTTP Auth & Interactive / Method Enforcement
     for (const [method, endpoint, headers] of [
       ['GET', '/', {}],
       ['GET', '/?token=bad-token', {}],
       ['GET', '/api/state', {}],
       ['GET', '/api/state', { Authorization: 'Bearer bad-token' }],
-      ['GET', '/api/stream', {}]
+      ['GET', '/api/stream', {}],
+      ['POST', '/api/terminal/input', {}]
     ]) {
       const res = await fetch(`${localBase}${endpoint}`, { method, headers });
       assert.equal(res.status, 401, `Expected 401 for ${method} ${endpoint}`);
     }
-    for (const method of ['POST', 'PUT', 'DELETE']) {
+    for (const method of ['PUT', 'DELETE']) {
       const res = await fetch(`${localBase}/api/terminal/input?token=${encodeURIComponent(token)}`, {
         method,
         headers: { 'Content-Type': 'application/json' },
@@ -861,18 +863,20 @@ async function remoteConnectTest() {
       assert.equal(res.status, 405, `Expected 405 for authenticated ${method}`);
     }
 
-    // 4. Project grouping & live SSE streaming (active + background projects)
+    // 4. Project grouping, live SSE streaming & Interactive POST control
     sseClient = await connectSseStream(`${localBase}/api/stream?token=${encodeURIComponent(token)}`);
     assert.equal(sseClient.statusCode, 200);
     const snapEv = await sseClient.waitForEvent((e) => e.event === 'snapshot');
     const initialSnap = JSON.parse(snapEv.data);
-    assert.equal(initialSnap.readOnly, true);
+    assert.equal(initialSnap.readOnly, false, 'Default Remote Connect starts in Interactive mode');
     const apiFront = initialSnap.projects.find((p) => p.id === frontId);
     const apiBack = initialSnap.projects.find((p) => p.id === backendId);
     assert.ok(apiFront && apiBack, 'Remote snapshot includes all workspace projects by canonical URI');
-    assert.ok(apiFront.terminals.some((t) => t.id === frontTerm.creationOptions.env.ORCAL_TERMINAL_ID),
+    const frontTermId = frontTerm.creationOptions.env.ORCAL_TERMINAL_ID;
+    const backTermId = backTerm.creationOptions.env.ORCAL_TERMINAL_ID;
+    assert.ok(apiFront.terminals.some((t) => t.id === frontTermId),
       'Frontend terminal grouped under frontend project');
-    assert.ok(apiBack.terminals.some((t) => t.id === backTerm.creationOptions.env.ORCAL_TERMINAL_ID),
+    assert.ok(apiBack.terminals.some((t) => t.id === backTermId),
       'Background terminal grouped under backend project');
 
     const backHasShellInt = await eventually(() => Boolean(backTerm.shellIntegration), 'Shell integration attached on background terminal')
@@ -881,14 +885,49 @@ async function remoteConnectTest() {
     if (backHasShellInt) {
       const marker = 'ORCAL_REMOTE_BG_STREAM_OK';
       const cmd = process.platform === 'win32' ? `Write-Output ${marker}` : `echo ${marker}`;
-      backTerm.shellIntegration.executeCommand(cmd);
+      const postRes = await fetch(`${localBase}/api/terminal/input?token=${encodeURIComponent(token)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ projectId: backendId, terminalId: backTermId, text: cmd, submit: true })
+      });
+      assert.equal(postRes.status, 200, 'Authenticated POST /api/terminal/input accepted in interactive mode');
+      assert.equal(vscode.window.activeTerminal, backTerm, 'Remote input automatically focused & locked onto target terminal in VS Code');
       const outEv = await sseClient.waitForEvent((e) =>
         e.event === 'terminal-output' && JSON.parse(e.data).lines.some((l) => l.includes(marker))
       );
-      assert.equal(JSON.parse(outEv.data).projectId, backendId, 'Background terminal output carries canonical backend projectId');
+      assert.equal(JSON.parse(outEv.data).projectId, backendId, 'Interactive remote command streamed output with canonical backend projectId');
     }
 
-    // 5. Real Chromium/CDP mobile viewport test (375x667 and 320x568)
+    const keyRes = await fetch(`${localBase}/api/terminal/key?token=${encodeURIComponent(token)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ projectId: backendId, terminalId: backTermId, key: 'ctrl+c' })
+    });
+    assert.equal(keyRes.status, 200, 'POST /api/terminal/key accepted');
+
+    // Verify phone photo upload & Git Diff endpoints work end-to-end
+    const png1x1 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+    const uploadRes = await fetch(`${localBase}/api/terminal/upload?token=${encodeURIComponent(token)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        projectId: backendId,
+        terminalId: backTermId,
+        fileName: 'phone-shot.png',
+        mimeType: 'image/png',
+        base64: png1x1,
+        prompt: '',
+        submit: false
+      })
+    });
+    assert.equal(uploadRes.status, 200, 'POST /api/terminal/upload accepted');
+    const uploadData = await uploadRes.json();
+    assert.ok(uploadData.ok && uploadData.savedPath?.endsWith('.png'), 'Upload saved PNG to local disk');
+
+    const diffRes = await fetch(`${localBase}/api/git/diff?projectId=${encodeURIComponent(frontId)}&token=${encodeURIComponent(token)}`);
+    assert.equal(diffRes.status, 200, 'GET /api/git/diff responded cleanly');
+
+    // 5. Real Chromium/CDP mobile viewport test (375x667 and 320x568): bright light theme + interactive drawer + read-only toggle
     mobileSession = await launchMobileCdpSession(localUrl);
     const mobileTarget = mobileSession.target;
 
@@ -903,17 +942,25 @@ async function remoteConnectTest() {
       (await evalMobile("document.querySelectorAll('.project-card').length")) >= 3,
     'Mobile Web UI connected live and rendered project cards');
 
-    assert.equal(await evalMobile("document.getElementById('readonly-badge')?.textContent.trim()"), 'Read-Only');
+    assert.equal(await evalMobile("document.documentElement.getAttribute('data-theme')"), 'light',
+      'Mobile UI defaults to clean bright light theme');
+    assert.equal(await evalMobile("document.getElementById('readonly-badge')?.textContent.trim()"), 'Interactive');
     assert.ok(await evalMobile('document.documentElement.scrollWidth <= window.innerWidth'),
       'Zero horizontal overflow at 375px mobile width');
-    assert.equal(await evalMobile("document.querySelectorAll('form, textarea').length"), 0,
-      'Mobile UI has zero <form> or <textarea> controls');
     assert.ok(await evalMobile(`Boolean(document.querySelector('[data-project-id="${backendId}"] .terminal-card'))`),
       'Mobile UI groups backend terminal under backend project card');
     if (backHasShellInt) {
       await eventually(async () => await evalMobile("document.body.textContent.includes('ORCAL_REMOTE_BG_STREAM_OK')"),
         'Mobile UI displays streamed background terminal output');
     }
+
+    // Open full-screen interactive terminal modal & verify interactive dock + zero overflow
+    await evalMobile(`document.querySelector('[data-project-id="${backendId}"] .terminal-card')?.click()`);
+    await eventually(async () =>
+      (await evalMobile("document.getElementById('terminal-modal')?.hidden === false && document.getElementById('fs-dock')?.hidden === false")),
+    'Full-screen interactive terminal modal & dock opened');
+    assert.ok(await evalMobile('document.documentElement.scrollWidth <= window.innerWidth'),
+      'Zero horizontal overflow in full-screen modal at 375px');
 
     await debugCommand(mobileTarget, 'Emulation.setDeviceMetricsOverride', {
       width: 320, height: 568, deviceScaleFactor: 2, mobile: true
@@ -922,8 +969,33 @@ async function remoteConnectTest() {
     assert.ok(await evalMobile('document.documentElement.scrollWidth <= window.innerWidth'),
       'Zero horizontal overflow at 320px mobile width');
 
+    // Reveal Connect panel (remote input had switched focus to backTerm), then toggle Read-Only
+    await vscode.commands.executeCommand('orcal.connectRemote');
+    const liveConnectPanel = await eventually(() => findWebviewWithSelector('#interaction-toggle-btn'), 'Revealed Connect panel');
+
+    await eventually(() => evalWebview(liveConnectPanel, `
+      const btn = view.querySelector('#interaction-toggle-btn');
+      if (!btn || btn.textContent?.trim() !== 'Interactive') return false;
+      btn.click();
+      return true;
+    `), 'Toggled Connect panel to Read-Only');
+    await eventually(async () =>
+      (await evalWebview(liveConnectPanel, "return view.querySelector('#interaction-toggle-btn')?.textContent?.trim();")) === 'Read-Only',
+    'Connect panel confirmed Read-Only mode');
+
+    const roPostRes = await fetch(`${localBase}/api/terminal/input?token=${encodeURIComponent(token)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ projectId: backendId, terminalId: backTermId, text: 'echo blocked' })
+    });
+    assert.equal(roPostRes.status, 405, 'Toggling Read-Only immediately blocks POST /api/terminal/input with 405');
+    await eventually(async () =>
+      (await evalMobile("document.getElementById('readonly-badge')?.textContent.trim() === 'Read-Only' && document.getElementById('fs-dock')?.hidden === true")),
+    'Mobile UI updated live to Read-Only and hid interactive dock');
+    await evalMobile("document.getElementById('fs-close')?.click()");
+
     // 6. Token regeneration invalidates old token, updates QR SVG, and expires mobile client
-    await eventually(() => evalWebview(connectPanel, `
+    await eventually(() => evalWebview(liveConnectPanel, `
       const btn = view.querySelector('#regen-token-btn');
       if (!btn) return false;
       btn.click();
@@ -931,12 +1003,12 @@ async function remoteConnectTest() {
     `), 'Clicked Regenerate Token');
 
     const newUrl = await eventually(async () => {
-      const val = await evalWebview(connectPanel, "return view.querySelector('#url-input')?.value;");
+      const val = await evalWebview(liveConnectPanel, "return view.querySelector('#url-input')?.value;");
       return val && val !== lanUrl ? val : undefined;
     }, 'Regenerated URL updated in Connect panel');
     const newToken = new URL(newUrl).searchParams.get('token');
     assert.ok(newToken && newToken !== token, 'Regenerated token strictly differs from old token');
-    const newQrSvg = await evalWebview(connectPanel, "return view.querySelector('#qr-frame svg')?.outerHTML;");
+    const newQrSvg = await evalWebview(liveConnectPanel, "return view.querySelector('#qr-frame svg')?.outerHTML;");
     assert.equal(decodeQrSvg(newQrSvg).payload, newUrl, 'Regenerated QR SVG decodes to new URL');
 
     const oldRes = await fetch(`${localBase}/api/state?token=${encodeURIComponent(token)}`);
@@ -952,7 +1024,8 @@ async function remoteConnectTest() {
     sseClient.close();
     sseClient = undefined;
 
-    // 7. Closing Connect panel keeps server alive; disconnectRemote stops it
+    // 7. Closing Connect panel keeps server alive; disconnectRemote stops it; restarting preserves persisted token & port
+    await vscode.commands.executeCommand('orcal.connectRemote');
     await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
     const aliveAfterClose = await fetch(`${localBase}/api/state?token=${encodeURIComponent(newToken)}`);
     assert.equal(aliveAfterClose.status, 200, 'Closing Connect panel tab preserves active server');
@@ -963,10 +1036,12 @@ async function remoteConnectTest() {
     'Sidebar #connect-remote cleared active state after disconnect');
     await assert.rejects(() => fetch(`${localBase}/api/state?token=${encodeURIComponent(newToken)}`));
 
-    // 8. Remote Internet mode via publicUrl + independent QR decode
+    // 8. Remote Internet mode via publicUrl + independent QR decode + persistent token reuse
     await remoteConfig.update('publicUrl', 'https://orcal-e2e.example.com/subpath/', vscode.ConfigurationTarget.Global);
     const remoteStart = await vscode.commands.executeCommand('orcal.connectRemote');
     assert.equal(remoteStart.running, true);
+    assert.equal(remoteStart.token, newToken, 'Restarting Remote Connect reuses the persisted token without expiring links');
+    assert.equal(String(remoteStart.port), String(port), 'Restarting Remote Connect reuses the persisted LAN port');
     const remotePanel = await eventually(() => findWebviewWithSelector('#mode-remote'), 'Reopened Connect panel');
     await eventually(() => evalWebview(remotePanel, `
       const btn = view.querySelector('#mode-remote');
@@ -989,6 +1064,7 @@ async function remoteConnectTest() {
     await vscode.commands.executeCommand('orcal.disconnectRemote').catch(() => {});
     await vscode.commands.executeCommand('workbench.action.unlockEditorGroup').catch(() => {});
     await remoteConfig.update('publicUrl', prevPublicUrl, vscode.ConfigurationTarget.Global);
+    await remoteConfig.update('allowInteraction', prevAllowInteraction, vscode.ConfigurationTarget.Global);
     const openProjTabs = vscode.window.tabGroups.all.flatMap((g) => g.tabs).filter(({ input }) =>
       input instanceof vscode.TabInputText && input.uri.fsPath.endsWith('project.txt')
     );
@@ -1158,6 +1234,11 @@ async function agentSessionTest() {
 
   const commands = await vscode.commands.getCommands(true);
   assert.ok(commands.includes('orcal.newAgentTerminal'), 'orcal.newAgentTerminal command is registered');
+  assert.ok(commands.includes('orcal.createWorktree'), 'orcal.createWorktree command is registered');
+  assert.ok(commands.includes('orcal.removeWorktree'), 'orcal.removeWorktree command is registered');
+  assert.ok(commands.includes('orcal.reviewProjectDiff'), 'orcal.reviewProjectDiff command is registered');
+  assert.ok(commands.includes('orcal.sendDiffCommentToTerminal'), 'orcal.sendDiffCommentToTerminal command is registered');
+  assert.ok(commands.includes('orcal.gitCommitAndPr'), 'orcal.gitCommitAndPr command is registered');
 
   const termCfg = vscode.workspace.getConfiguration('orcal.terminal');
   assert.equal(termCfg.get('autoResumeAgents'), 'auto', 'autoResumeAgents defaults to auto');

@@ -16,7 +16,8 @@ export class ProjectsView implements vscode.WebviewViewProvider {
     private readonly terminals: ProjectTerminals,
     private readonly branches: ProjectBranches,
     private readonly isRemoteConnected: () => boolean = () => false,
-    private readonly getDropBehavior: () => TerminalDropBehavior = () => 'imagesAndExternal'
+    private readonly getDropBehavior: () => TerminalDropBehavior = () => 'imagesAndExternal',
+    private readonly getProjectGitMeta: (id: string) => { changedFilesCount?: number; isWorktree?: boolean } | undefined = () => undefined
   ) {}
 
   resolveWebviewView(view: vscode.WebviewView): void {
@@ -67,6 +68,15 @@ export class ProjectsView implements vscode.WebviewViewProvider {
             break;
           case 'newAgentTerminal':
             void vscode.commands.executeCommand('orcal.newAgentTerminal', message.id);
+            break;
+          case 'reviewDiff':
+            void vscode.commands.executeCommand('orcal.reviewProjectDiff', message.id);
+            break;
+          case 'gitPr':
+            void vscode.commands.executeCommand('orcal.gitCommitAndPr', message.id);
+            break;
+          case 'newWorktree':
+            void vscode.commands.executeCommand('orcal.createWorktree', message.id);
             break;
           case 'actions':
             void vscode.commands.executeCommand('orcal.projectActions', message.id);
@@ -125,6 +135,11 @@ export class ProjectsView implements vscode.WebviewViewProvider {
   <button id="show-hidden" type="button" hidden>Show hidden projects</button>
   <div id="project-detail" hidden>
     <p id="hidden-active" class="section-status" hidden></p>
+    <div id="project-git-bar" class="git-quick-bar">
+      <button id="btn-review-diff" class="mode-pill" type="button" title="Review changed files & send diff comments to AI agent">Diff</button>
+      <button id="btn-git-pr" class="mode-pill" type="button" title="Commit, push, create PR & send CI errors to AI agent">Commit / PR</button>
+      <button id="btn-new-worktree" class="mode-pill" type="button" title="Create an isolated parallel Git worktree with setup script">+ Worktree</button>
+    </div>
     <section aria-labelledby="terminals-heading">
       <header class="section-header">
         <h2 id="terminals-heading">Terminals</h2>
@@ -159,10 +174,13 @@ export class ProjectsView implements vscode.WebviewViewProvider {
     const projects = visibleFolders.map((folder) => {
       const { name, uri } = folder;
       const id = uri.toString();
+      const gitMeta = this.getProjectGitMeta(id);
       return {
         id, name, path: uri.fsPath, disambiguation: this.projects.disambiguation(folder, visibleFolders), color: this.projects.color(id),
         pinned: this.projects.isPinned(id),
         branch: this.branches.get(id),
+        changedFilesCount: gitMeta?.changedFilesCount ?? 0,
+        isWorktree: Boolean(gitMeta?.isWorktree),
         sessionCount: counts.get(projectKey(id)) ?? 0
       };
     });
