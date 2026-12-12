@@ -532,6 +532,16 @@
         "title": "Git Commit, PR & CI Status…",
         "category": "Orcal",
         "icon": "$(git-pull-request)"
+      },
+      {
+        "command": "orcal.enableSessionHooks",
+        "title": "Enable Exact Agent Resume (Claude Code, Antigravity)",
+        "category": "Orcal"
+      },
+      {
+        "command": "orcal.disableSessionHooks",
+        "title": "Disable Exact Agent Resume",
+        "category": "Orcal"
       }
     ],
     "keybindings": [

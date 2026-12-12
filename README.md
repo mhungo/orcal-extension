@@ -11,6 +11,10 @@ Orcal requires desktop VS Code 1.106 or later and local project folders. Opening
 
 If you used a VSIX with the old ID `orcal-local.orcal-projects`, disable that copy to avoid duplicate commands and views. Set your project colors again under the new ID.
 
+## Exact agent resume
+
+Run **Orcal: Enable Exact Agent Resume** once to have `claude` and `agy` report their conversation id through their own hooks. Without it, an agent started without an id can only be resumed as the most recent conversation in the folder, so two agents in one project can reopen the same one. The hooks are added to `~/.claude/settings.json` and `~/.gemini/config/hooks.json` (a `.orcal-backup` copy is kept), act only inside Orcal terminals, and are removed by **Disable Exact Agent Resume**.
+
 ## Open and switch projects
 
 1. Opening a saved `.code-workspace` file shows **Orcal Projects** in the sidebar automatically. When opening a folder directly, select **Orcal Projects** in the Activity Bar. Folders already in your workspace appear automatically. Use **Add Project Folders…** to add more.
