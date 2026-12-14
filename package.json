@@ -2,7 +2,7 @@
   "name": "orcal-projects",
   "displayName": "Orcal Projects",
   "description": "Switch between local VS Code projects, their files, and native terminal tabs.",
-  "version": "0.8.18",
+  "version": "0.8.20",
   "publisher": "mhungo",
   "engines": {
     "vscode": "^1.106.0"
@@ -72,6 +72,11 @@
           "type": "boolean",
           "default": true,
           "description": "Automatically download and manage the cloudflared binary inside extension storage when Remote (Internet) mode is activated."
+        },
+        "orcal.remoteConnect.autoFallbackSsh": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically fall back to a built-in non-interactive OpenSSH reverse tunnel (localhost.run) when cloudflared cannot connect on the current network."
         },
         "orcal.remoteConnect.allowInteraction": {
           "type": "boolean",

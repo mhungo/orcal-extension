@@ -1734,6 +1734,442 @@ test('cloudflaredInstaller & TunnelManager auto-install: asset mapping, download
 });
 
 // ============================================================================
+// Suite 7: Resilient Auto-Setup, URL Filtering, Self-Healing & SSH Fallback
+// ============================================================================
+
+test('remoteTunnel & cloudflaredInstaller: api.trycloudflare.com rejection, self-healing verify, force repair, retry, multi-waiter & SSH fallback', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const {
+    ensureManagedCloudflared,
+    getManagedCloudflaredPath,
+    resetVerifiedCloudflaredCache
+  } = require('../out/cloudflaredInstaller.js');
+  const {
+    TunnelManager,
+    buildNonInteractiveSshArgs,
+    extractSshTunnelUrl,
+    formatOpenSshOptionPath,
+    resolveSshBinary,
+    waitForCloudflaredReachable
+  } = require('../out/remoteTunnel.js');
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'orcal-resilient-'));
+  resetVerifiedCloudflaredCache();
+
+  try {
+    // 1. cloudflared error mentioning api.trycloudflare.com must NOT match as tunnel URL
+    const apiUrlMgr = new TunnelManager({
+      existsSync: (p) => p === '/opt/homebrew/bin/cloudflared',
+      env: { PATH: '/usr/bin' },
+      spawnProcess: () => {
+        const proc = makeFakeChildProcess();
+        setImmediate(() => {
+          proc.stderr.emit(
+            'data',
+            Buffer.from(
+              'ERR failed to request quick Tunnel: Post "https://api.trycloudflare.com/tunnel": tls: failed to verify certificate: x509: certificate signed by unknown authority\n'
+            )
+          );
+          setImmediate(() => proc.emit('exit', 1, null));
+        });
+        return proc;
+      }
+    });
+    const apiErrState = await apiUrlMgr.start({ port: 4300, token: 'tokapi' });
+    assert.equal(apiErrState.status, 'error');
+    assert.equal(apiErrState.url, undefined);
+    assert.match(apiErrState.error, /TLS certificate verification failed/i);
+    await apiUrlMgr.stop();
+
+    // 2. Self-healing: corrupt cached binary fails verifyBinary -> deleted & re-downloaded
+    const healStorage = path.join(tmpRoot, 'heal-store');
+    const healBinPath = getManagedCloudflaredPath(healStorage, 'linux');
+    fs.mkdirSync(path.dirname(healBinPath), { recursive: true });
+    fs.writeFileSync(healBinPath, 'CORRUPT_BINARY', 'utf8');
+
+    const goodPayload = Buffer.from('#!/bin/sh\necho good-cloudflared\n', 'utf8');
+    let verifyCalls = 0;
+    let healDownloads = 0;
+    const healProgress = [];
+    const healedPath = await ensureManagedCloudflared({
+      storageDir: healStorage,
+      platform: 'linux',
+      arch: 'x64',
+      onProgress: (p) => healProgress.push(p),
+      fetchFn: async () => {
+        healDownloads++;
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => String(goodPayload.length) },
+          body: new ReadableStream({
+            start(c) {
+              c.enqueue(goodPayload);
+              c.close();
+            }
+          })
+        };
+      },
+      verifyBinary: async (bin) => {
+        verifyCalls++;
+        const content = fs.readFileSync(bin, 'utf8');
+        if (content === 'CORRUPT_BINARY') {
+          throw new Error('Exec format error');
+        }
+      }
+    });
+    assert.equal(healedPath, healBinPath);
+    assert.equal(healDownloads, 1);
+    assert.equal(verifyCalls, 2);
+    assert.equal(fs.readFileSync(healBinPath, 'utf8'), goodPayload.toString('utf8'));
+    assert.ok(healProgress.some((p) => p.stage === 'verifying'));
+
+    // 3. force: true replaces existing cached binary and runs verifyBinary
+    const repairedPayload = Buffer.from('#!/bin/sh\necho repaired-cloudflared\n', 'utf8');
+    const forceProgress = [];
+    let forceDownloads = 0;
+    const forcedPath = await ensureManagedCloudflared({
+      storageDir: healStorage,
+      platform: 'linux',
+      arch: 'x64',
+      force: true,
+      onProgress: (p) => forceProgress.push(p),
+      fetchFn: async () => {
+        forceDownloads++;
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => String(repairedPayload.length) },
+          body: new ReadableStream({
+            start(c) {
+              c.enqueue(repairedPayload);
+              c.close();
+            }
+          })
+        };
+      },
+      verifyBinary: async () => {}
+    });
+    assert.equal(forcedPath, healBinPath);
+    assert.equal(forceDownloads, 1);
+    assert.equal(fs.readFileSync(healBinPath, 'utf8'), repairedPayload.toString('utf8'));
+    assert.ok(forceProgress.some((p) => p.stage === 'verifying'));
+
+    // 4. Transient HTTP 502 on 1st attempt retries and succeeds on 2nd attempt
+    const retryStorage = path.join(tmpRoot, 'retry-store');
+    let retryAttempts = 0;
+    const retryPath = await ensureManagedCloudflared({
+      storageDir: retryStorage,
+      platform: 'linux',
+      arch: 'x64',
+      retryDelayMs: 10,
+      fetchFn: async () => {
+        retryAttempts++;
+        if (retryAttempts === 1) {
+          return {
+            ok: false,
+            status: 502,
+            headers: { get: () => null }
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => String(goodPayload.length) },
+          body: new ReadableStream({
+            start(c) {
+              c.enqueue(goodPayload);
+              c.close();
+            }
+          })
+        };
+      }
+    });
+    assert.equal(retryAttempts, 2);
+    assert.equal(fs.readFileSync(retryPath, 'utf8'), goodPayload.toString('utf8'));
+
+    // 5. Multi-waiter sharing: caller 2 receives progress & succeeds even if caller 1 aborts
+    const sharedStorage = path.join(tmpRoot, 'shared-store');
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+    let releaseFetch;
+    let sharedFetchCount = 0;
+    const p2Progress = [];
+
+    const p1 = ensureManagedCloudflared({
+      storageDir: sharedStorage,
+      platform: 'linux',
+      arch: 'x64',
+      signal: ac1.signal,
+      fetchFn: () =>
+        new Promise((resolve) => {
+          sharedFetchCount++;
+          releaseFetch = () =>
+            resolve({
+              ok: true,
+              status: 200,
+              headers: { get: () => String(goodPayload.length) },
+              body: new ReadableStream({
+                start(c) {
+                  c.enqueue(goodPayload);
+                  c.close();
+                }
+              })
+            });
+        })
+    });
+    await delay(10);
+    const p2 = ensureManagedCloudflared({
+      storageDir: sharedStorage,
+      platform: 'linux',
+      arch: 'x64',
+      signal: ac2.signal,
+      onProgress: (p) => p2Progress.push(p)
+    });
+    ac1.abort();
+    await assert.rejects(() => p1, /abort/i);
+    releaseFetch();
+    const sharedPath = await p2;
+    assert.equal(sharedFetchCount, 1);
+    assert.equal(sharedPath, getManagedCloudflaredPath(sharedStorage, 'linux'));
+    assert.ok(p2Progress.some((p) => p.stage === 'downloading' && p.percent === 100));
+
+    // 6. System cloudflared failure auto-installs & falls back to managed cloudflared
+    const spawnedCommands = [];
+    const sysFallbackMgr = new TunnelManager({
+      existsSync: (p) => p === '/opt/homebrew/bin/cloudflared',
+      env: { PATH: '/usr/bin' },
+      ensureManagedCloudflared: async () => '/managed/bin/cloudflared',
+      spawnProcess: (cmd) => {
+        spawnedCommands.push(cmd);
+        const proc = makeFakeChildProcess();
+        if (cmd === '/opt/homebrew/bin/cloudflared') {
+          setImmediate(() => proc.emit('exit', 1, null));
+        } else {
+          setImmediate(() =>
+            proc.stderr.emit('data', Buffer.from('INF | https://managed-healed.trycloudflare.com |\n'))
+          );
+        }
+        return proc;
+      }
+    });
+    const sysHealedState = await sysFallbackMgr.start({
+      port: 4301,
+      token: 'tokheal',
+      managedCloudflaredPath: '/managed/bin/cloudflared',
+      autoInstallCloudflared: true
+    });
+    assert.deepEqual(spawnedCommands, ['/opt/homebrew/bin/cloudflared', '/managed/bin/cloudflared']);
+    assert.equal(sysHealedState.status, 'connected');
+    assert.equal(sysHealedState.provider, 'cloudflared');
+    assert.equal(sysHealedState.url, 'https://managed-healed.trycloudflare.com/?token=tokheal');
+    await sysFallbackMgr.stop();
+
+    // 7. buildNonInteractiveSshArgs & resolveSshBinary + automatic SSH fallback on cloudflared failure
+    const sshArgs = buildNonInteractiveSshArgs(4567, '/tmp/orcal/ssh_known_hosts');
+    assert.ok(sshArgs.includes('-T') && sshArgs.includes('-n'));
+    assert.ok(sshArgs.includes('StrictHostKeyChecking=accept-new'));
+    assert.ok(sshArgs.includes('UserKnownHostsFile=/tmp/orcal/ssh_known_hosts'));
+    assert.ok(sshArgs.includes('NumberOfPasswordPrompts=0'));
+    assert.ok(sshArgs.includes('ExitOnForwardFailure=yes'));
+    assert.ok(sshArgs.includes('80:127.0.0.1:4567'));
+    assert.equal(sshArgs.at(-1), 'nokey@localhost.run');
+
+    assert.equal(
+      resolveSshBinary({
+        existsSync: (p) => p === '/usr/bin/ssh',
+        env: { PATH: '/nonexistent' },
+        platform: 'darwin'
+      }),
+      '/usr/bin/ssh'
+    );
+
+    let capturedSshArgs;
+    const sshFallbackMgr = new TunnelManager({
+      existsSync: (p) => p === '/opt/homebrew/bin/cloudflared' || p === '/usr/bin/ssh',
+      env: { PATH: '/usr/bin' },
+      spawnProcess: (cmd, args) => {
+        const proc = makeFakeChildProcess();
+        if (cmd.includes('cloudflared')) {
+          setImmediate(() => {
+            proc.stderr.emit('data', Buffer.from('ERR failed to dial tcp 198.41.192.7:7844: i/o timeout\n'));
+            setImmediate(() => proc.emit('exit', 1, null));
+          });
+        } else {
+          capturedSshArgs = args;
+          setImmediate(() => {
+            proc.stdout.emit(
+              'data',
+              Buffer.from(
+                [
+                  'Connect to http://localhost.run or https://localhost.run/docs/forever-free/',
+                  'Manage tunnels at https://admin.localhost.run/',
+                  'abc123xyz.lhr.life tunneled with tls termination, https://abc123xyz.lhr.life'
+                ].join('\n') + '\n'
+              )
+            );
+          });
+        }
+        return proc;
+      }
+    });
+    const sshState = await sshFallbackMgr.start({
+      port: 4302,
+      token: 'tokssh',
+      autoSshFallback: true,
+      sshKnownHostsPath: '/tmp/orcal/ssh_known_hosts'
+    });
+    assert.equal(sshState.status, 'connected');
+    assert.equal(sshState.provider, 'ssh');
+    assert.equal(sshState.url, 'https://abc123xyz.lhr.life/?token=tokssh');
+    assert.ok(capturedSshArgs.includes('StrictHostKeyChecking=accept-new'));
+    assert.ok(capturedSshArgs.includes('UserKnownHostsFile=/tmp/orcal/ssh_known_hosts'));
+    await sshFallbackMgr.stop();
+
+    // 8. waitForCloudflaredReachable ignores 404/405 (e.g. api.trycloudflare.com) and resolves on 401
+    const statusSeq = [405, 404, 530, 401];
+    let statusIdx = 0;
+    await waitForCloudflaredReachable(
+      'https://status-filter.trycloudflare.com',
+      new AbortController().signal,
+      async () => ({ status: statusSeq[statusIdx++] }),
+      5
+    );
+    assert.equal(statusIdx, 4);
+
+    // 9. Space-safe UserKnownHostsFile, PubkeyAuthentication=no, banner-safe SSH URL extraction & port-443 fallback
+    assert.equal(
+      formatOpenSshOptionPath('/Users/test/Library/Application Support/Code/ssh_known_hosts'),
+      '"/Users/test/Library/Application Support/Code/ssh_known_hosts"'
+    );
+    const spacedSshArgs = buildNonInteractiveSshArgs(
+      4568,
+      '/Users/test/Library/Application Support/Code/ssh_known_hosts'
+    );
+    assert.ok(spacedSshArgs.includes('PubkeyAuthentication=no'));
+    assert.ok(
+      spacedSshArgs.includes(
+        'UserKnownHostsFile="/Users/test/Library/Application Support/Code/ssh_known_hosts"'
+      )
+    );
+
+    const bannerOnly = [
+      'Welcome to localhost.run!',
+      'Follow your favourite https://twitter.com/localhost_run',
+      '(If you get a permission denied error check the faq for how to connect with a key or',
+      'see http://localhost.run/docs/forever-free/)'
+    ].join('\n');
+    assert.equal(extractSshTunnelUrl(bannerOnly), undefined);
+    assert.equal(
+      extractSshTunnelUrl(
+        `${bannerOnly}\nrand99.lhr.rocks tunneled with tls termination, https://rand99.lhr.rocks`
+      ),
+      'https://rand99.lhr.rocks'
+    );
+    assert.equal(
+      extractSshTunnelUrl('rand77.app.lhr.life tunneled with tls termination, https://rand77.app.lhr.life'),
+      'https://rand77.app.lhr.life'
+    );
+    assert.equal(
+      extractSshTunnelUrl('myid.lhrtunnel.link tunneled with tls termination, https://myid.lhrtunnel.link'),
+      'https://myid.lhrtunnel.link'
+    );
+    assert.equal(
+      extractSshTunnelUrl('{"type":"run.localhost.tunnel.registered","data":{"address":"json-123.app.lhr.life"}}'),
+      'https://json-123.app.lhr.life'
+    );
+
+    // Primary localhost.run fails (and banner FAQ text must NOT be misreported as Permission denied)
+    // -> automatically falls back to port-443 Pinggy SSH tunnel
+    const sshAttempts = [];
+    const dualSshMgr = new TunnelManager({
+      existsSync: (p) => p === '/usr/bin/ssh',
+      env: { PATH: '/usr/bin' },
+      spawnProcess: (_cmd, args) => {
+        sshAttempts.push(args);
+        const proc = makeFakeChildProcess();
+        if (args.includes('nokey@localhost.run')) {
+          setImmediate(() => {
+            proc.stdout.emit('data', Buffer.from(`${bannerOnly}\n`));
+            setImmediate(() => proc.emit('exit', 255, null));
+          });
+        } else {
+          setImmediate(() => {
+            proc.stdout.emit(
+              'data',
+              Buffer.from('HTTP/HTTPS Tunnel:\nhttps://test-443.a.pinggy.link\n')
+            );
+          });
+        }
+        return proc;
+      }
+    });
+    const dualSshState = await dualSshMgr.start({
+      port: 4303,
+      token: 'tokpinggy',
+      autoSshFallback: true,
+      sshKnownHostsPath: '/Users/test/Library/Application Support/Code/ssh_known_hosts'
+    });
+    assert.equal(sshAttempts.length, 2);
+    assert.ok(sshAttempts[1].includes('-p') && sshAttempts[1].includes('443'));
+    assert.equal(sshAttempts[1].at(-1), 'a.pinggy.io');
+    assert.equal(dualSshState.status, 'connected');
+    assert.equal(dualSshState.provider, 'ssh');
+    assert.equal(dualSshState.url, 'https://test-443.a.pinggy.link/?token=tokpinggy');
+    await dualSshMgr.stop();
+
+    // Verify SSH banner FAQ line is not misreported when both SSH stages fail
+    const bothSshFailMgr = new TunnelManager({
+      existsSync: (p) => p === '/usr/bin/ssh',
+      env: { PATH: '/usr/bin' },
+      spawnProcess: () => {
+        const proc = makeFakeChildProcess();
+        setImmediate(() => {
+          proc.stdout.emit('data', Buffer.from(`${bannerOnly}\n`));
+          setImmediate(() => proc.emit('exit', 255, null));
+        });
+        return proc;
+      }
+    });
+    const bothFailState = await bothSshFailMgr.start({
+      port: 4304,
+      token: 'tokbothfail',
+      autoSshFallback: true
+    });
+    assert.equal(bothFailState.status, 'error');
+    assert.equal(bothFailState.provider, 'ssh');
+    assert.ok(!bothFailState.error.includes('If you get a permission denied'));
+    await bothSshFailMgr.stop();
+
+    // 10. cloudflared exit code 1 with generic ERR line surfaces the ERR message
+    const cfGenericErrMgr = new TunnelManager({
+      existsSync: (p) => p === '/opt/homebrew/bin/cloudflared',
+      env: { PATH: '/usr/bin' },
+      spawnProcess: () => {
+        const proc = makeFakeChildProcess();
+        setImmediate(() => {
+          proc.stderr.emit(
+            'data',
+            Buffer.from('2026-12-14T06:00:00Z ERR Cannot establish edge connection: stream canceled\n')
+          );
+          setImmediate(() => proc.emit('exit', 1, null));
+        });
+        return proc;
+      }
+    });
+    const cfGenericErr = await cfGenericErrMgr.start({ port: 4305, token: 'tokcferr' });
+    assert.equal(cfGenericErr.status, 'error');
+    assert.match(cfGenericErr.error, /Cannot establish edge connection: stream canceled/);
+    await cfGenericErrMgr.stop();
+  } finally {
+    resetVerifiedCloudflaredCache();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
 // Runner
 // ============================================================================
 
