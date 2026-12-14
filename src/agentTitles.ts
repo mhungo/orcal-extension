@@ -378,3 +378,24 @@ export class ProjectHistoryReader {
     return items.filter((x): x is Exclude<typeof x, undefined> => Boolean(x));
   }
 }
+
+/** Chỉ đọc tên Host alias từ ~/.ssh/config (bỏ qua wildcard và thông tin nhạy cảm). */
+export async function listSshHostAliases(home = os.homedir()): Promise<string[]> {
+  const raw = await fs.readFile(path.join(home, '.ssh', 'config'), 'utf8').catch(() => '');
+  if (!raw) return [];
+  const seen = new Set<string>();
+  const hosts: string[] = [];
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, '').trim();
+    const match = /^Host\s+(.+)$/i.exec(line);
+    if (!match) continue;
+    for (const token of match[1].split(/\s+/)) {
+      if (!token || /[*?!]/.test(token) || !/^[A-Za-z0-9._-]+$/.test(token)) continue;
+      if (!seen.has(token)) {
+        seen.add(token);
+        hosts.push(token);
+      }
+    }
+  }
+  return hosts;
+}

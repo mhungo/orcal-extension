@@ -435,6 +435,7 @@ body > * { flex: none; }
 .plus-badge.claude { color: #d97757; background: rgba(217, 119, 87, 0.16); }
 .plus-badge.codex { color: #10a37f; background: rgba(16, 163, 127, 0.16); }
 .plus-badge.omp { color: #b57edc; background: rgba(181, 126, 220, 0.16); }
+.plus-badge.ssh { color: #e5a93c; background: rgba(229, 169, 60, 0.16); }
 .plus-item-title {
   flex: 1 1 auto;
   min-width: 0;

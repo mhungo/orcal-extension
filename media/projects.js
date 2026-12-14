@@ -16,7 +16,7 @@ const newTerminalBtn = document.getElementById('new-terminal');
 const newMenu = document.getElementById('new-menu');
 const newMenuFilter = document.getElementById('new-menu-filter');
 const newMenuList = document.getElementById('new-menu-list');
-let state = { projects: [], active: undefined, sessions: [], history: [], remoteConnected: false, dropBehavior: 'imagesAndExternal' };
+let state = { projects: [], active: undefined, sessions: [], history: [], sshHosts: [], remoteConnected: false, dropBehavior: 'imagesAndExternal' };
 let receivedState = false;
 
 search.value = vscode.getState()?.query ?? '';
@@ -475,6 +475,29 @@ function renderNewMenu() {
         if (!state.active) return;
         if (item.kind) vscode.postMessage({ type: 'newAgentTerminal', id: state.active, kind: item.kind });
         else vscode.postMessage({ type: 'newTerminal', id: state.active });
+        closeNewMenu();
+      });
+      nodes.push(btn);
+    }
+  }
+
+  const sshHosts = Array.isArray(state.sshHosts) ? state.sshHosts : [];
+  const matchedSsh = sshHosts.filter((host) =>
+    !query || host.toLocaleLowerCase().includes(query) || 'ssh'.includes(query)
+  );
+  if (matchedSsh.length) {
+    nodes.push(element('div', 'plus-menu-group', 'SSH'));
+    for (const host of matchedSsh) {
+      const btn = element('button', 'plus-menu-item');
+      btn.type = 'button';
+      btn.setAttribute('role', 'menuitem');
+      const badge = element('span', 'plus-badge ssh', 'ssh');
+      const title = element('span', 'plus-item-title', host);
+      const hint = element('span', 'plus-item-meta', 'ssh');
+      btn.append(badge, title, hint);
+      btn.addEventListener('click', () => {
+        if (!state.active) return;
+        vscode.postMessage({ type: 'openSshTerminal', id: state.active, host });
         closeNewMenu();
       });
       nodes.push(btn);

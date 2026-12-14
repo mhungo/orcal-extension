@@ -22,7 +22,8 @@ export class ProjectsView implements vscode.WebviewViewProvider {
     private readonly getProjectGitMeta: (id: string) => { changedFilesCount?: number; isWorktree?: boolean } | undefined = () => undefined,
     private readonly getAgents: (id: string) => readonly AgentRow[] = () => [],
     private readonly getHistory: (id: string) => readonly ProjectHistoryItem[] = () => [],
-    private readonly loadHistory: (id: string) => Promise<void> = async () => {}
+    private readonly loadHistory: (id: string) => Promise<void> = async () => {},
+    private readonly getSshHosts: () => readonly string[] = () => []
   ) {}
 
   resolveWebviewView(view: vscode.WebviewView): void {
@@ -86,6 +87,11 @@ export class ProjectsView implements vscode.WebviewViewProvider {
             break;
           case 'refreshHistory':
             void this.loadHistory(message.id).then(() => this.refresh());
+            break;
+          case 'openSshTerminal':
+            if ('host' in message && typeof message.host === 'string') {
+              void vscode.commands.executeCommand('orcal.openSshTerminal', message.id, message.host);
+            }
             break;
           case 'reviewDiff':
             void vscode.commands.executeCommand('orcal.reviewProjectDiff', message.id);
@@ -211,8 +217,9 @@ export class ProjectsView implements vscode.WebviewViewProvider {
     const hidden = this.projects.hiddenFolders;
     const hiddenActive = hidden.find(({ uri }) => uri.toString() === active)?.name;
     const history = active ? this.getHistory(active) : [];
+    const sshHosts = this.getSshHosts();
     const state = {
-      type: 'state', active, projects, sessions, history, hiddenCount: hidden.length, hiddenActive, compact: this.projects.compact,
+      type: 'state', active, projects, sessions, history, sshHosts, hiddenCount: hidden.length, hiddenActive, compact: this.projects.compact,
       activeName: this.projects.find(active)?.name, activeColor: active ? this.projects.color(active) : undefined,
       remoteConnected: this.isRemoteConnected(),
       dropBehavior: this.getDropBehavior()

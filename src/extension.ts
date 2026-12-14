@@ -14,7 +14,7 @@ import {
 import { drainEvents, hooksInstalled, installHooks, removeHooks } from './sessionHooks';
 import { createQuotaStatus } from './quotaStatus';
 import { buildAgentRows, tabTitle, type AgentRow } from './agentBoard';
-import { ConversationReader, ProjectHistoryReader, type ConversationInfo } from './agentTitles';
+import { ConversationReader, ProjectHistoryReader, listSshHostAliases, type ConversationInfo } from './agentTitles';
 import {
   createGitWorktree,
   getGitTopLevel,
@@ -530,6 +530,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const conversationReader = new ConversationReader();
   const historyReader = new ProjectHistoryReader();
+  let sshHostAliases: string[] = [];
   let conversations = new Map<string, ConversationInfo>();
   let agentRows = new Map<string, AgentRow[]>();
   const view = new ProjectsView(
@@ -547,8 +548,11 @@ export function activate(context: vscode.ExtensionContext): void {
     },
     async (id) => {
       const folder = projects.find(id);
-      if (folder) await historyReader.list(folder.uri.fsPath, folder.uri.toString());
-    }
+      const tasks: Promise<unknown>[] = [listSshHostAliases().then((list) => { sshHostAliases = list; })];
+      if (folder) tasks.push(historyReader.list(folder.uri.fsPath, folder.uri.toString()));
+      await Promise.all(tasks);
+    },
+    () => sshHostAliases
   );
   const files = new ProjectFiles(context.workspaceState, (root, uri, preview) => openProjectFile(root, uri, preview));
   const projectStatus = vscode.window.createStatusBarItem('orcal.activeProject', vscode.StatusBarAlignment.Left, 25);
@@ -1615,6 +1619,11 @@ export function activate(context: vscode.ExtensionContext): void {
       }
       await layout(() => select(folder, { terminal: { create: true, agent: { kind: validKind, resume: true, sessionId } } }));
       scheduleAgentProbe();
+    })),
+    vscode.commands.registerCommand('orcal.openSshTerminal', (id?: string, host?: string) => run(async () => {
+      const folder = typeof id === 'string' ? projects.find(id) : projects.find(projects.activeId);
+      if (!folder || !host || !/^[A-Za-z0-9._-]+$/.test(host)) return;
+      await layout(() => select(folder, { terminal: { create: true, initialCommand: `ssh ${host}` } }));
     })),
     vscode.commands.registerCommand('orcal.createWorktree', (id?: string) => run(async () => {
       const folder = typeof id === 'string'
