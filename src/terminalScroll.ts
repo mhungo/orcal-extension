@@ -3,7 +3,8 @@ import * as vscode from 'vscode';
 // Hiding, moving or maximizing an editor group can leave a terminal scrolled to
 // the top of its history when it is shown again.
 export function followTerminalBottom(): vscode.Disposable {
-  let shown: vscode.Tab | undefined;
+  let shownTab: vscode.Tab | undefined;
+  let shownTerminal: vscode.Terminal | undefined;
   let timers: NodeJS.Timeout[] = [];
   const cancel = () => {
     timers.forEach(clearTimeout);
@@ -15,17 +16,21 @@ export function followTerminalBottom(): vscode.Disposable {
     }
   };
   const check = () => {
-    const active = vscode.window.tabGroups.activeTabGroup.activeTab;
-    // Title updates also raise tab events; only a newly shown tab may scroll.
-    if (active === shown) return;
-    shown = active;
+    const activeTab = vscode.window.tabGroups.activeTabGroup.activeTab;
+    const activeTerminal = vscode.window.activeTerminal;
+    // Title updates raise tab events on the same terminal; only re-scroll when tab or active terminal changes.
+    if (activeTab === shownTab && activeTerminal === shownTerminal) return;
+    shownTab = activeTab;
+    shownTerminal = activeTerminal;
     cancel();
-    // A full-screen agent redraws after the resize, so scroll once more.
-    timers = [150, 600].map((delay) => setTimeout(scroll, delay));
+    if (!(activeTab?.input instanceof vscode.TabInputTerminal)) return;
+    // Full-screen TUIs like agy redraw after group resize/show, so cover up to ~1.4s.
+    timers = [100, 350, 800, 1400].map((delay) => setTimeout(scroll, delay));
   };
   return vscode.Disposable.from(
     vscode.window.tabGroups.onDidChangeTabs(check),
     vscode.window.tabGroups.onDidChangeTabGroups(check),
+    vscode.window.onDidChangeActiveTerminal(check),
     { dispose: cancel }
   );
 }
