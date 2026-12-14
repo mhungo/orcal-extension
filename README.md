@@ -79,3 +79,16 @@ npm run package
 ```
 
 Press `F5` to launch the extension in an Extension Development Host. `npm test` launches an isolated VS Code instance. Set `VSCODE_EXECUTABLE_PATH` to use a specific VS Code binary.
+
+### Quy trình build & deploy (nhánh `feature/phongnv`)
+
+1. Phát triển, merge, commit và push Git trực tiếp tại thư mục `/Users/ttcn/Documents/PHONGNV.VN/orcal-extension` trên nhánh `feature/phongnv` (không tách nhánh con nếu chưa có yêu cầu).
+2. Đóng gói và deploy vào `~/.vscode/extensions/` để sử dụng ngay trong VS Code:
+
+```sh
+npm run compile
+npm run package
+"/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code" --install-extension orcal-projects-0.8.20.vsix --force
+```
+
+3. Chạy **Developer: Reload Window** trong VS Code để nạp bản mới nhất.
