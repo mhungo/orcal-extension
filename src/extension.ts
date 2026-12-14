@@ -1,6 +1,7 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { Projects, projectColorToken } from './projects';
+import { shouldOpenIsolatedWindow, shouldSwitchWindowFolder } from './projectRegistry';
 import { ProjectsView } from './view';
 import { followTerminalBottom } from './terminalScroll';
 import { ProjectTerminals, projectKey, type TerminalOpenOptions } from './terminals';
@@ -58,9 +59,9 @@ interface ProjectSelection {
 }
 
 export function activate(context: vscode.ExtensionContext): void {
-  const projects = new Projects(context.workspaceState);
-  const terminals = new ProjectTerminals(context.workspaceState);
-  const groups = new ProjectEditorGroups(() => terminals.tabProjects());
+  const projects = new Projects(context.workspaceState, context.globalState);
+  const terminals = new ProjectTerminals(context.workspaceState, () => projects.folders);
+  const groups = new ProjectEditorGroups(() => terminals.tabProjects(), (uri) => projects.ownerOf(uri));
   const branches = new ProjectBranches();
   const tracker = new TerminalOutputTracker();
   const REMOTE_KEY_SEQUENCES: Record<RemoteTerminalKey, string> = {
@@ -138,12 +139,50 @@ export function activate(context: vscode.ExtensionContext): void {
     );
 
     const wtUri = vscode.Uri.file(created.worktreePath);
+    const wtName = `${folder.name} (${created.branch})`;
+    if (projects.isDetachedMode) {
+      await projects.registerExternalProject(wtUri, wtName);
+      await projects.assignColors();
+      await branches.refresh(projects.folders);
+      refreshViews();
+      const wtFolder = projects.find(wtUri.toString());
+      if (wtFolder) {
+        await layout(() =>
+          select(wtFolder, {
+            terminal: {
+              create: true,
+              ...(agentKind ? { agent: { kind: agentKind, resume: false } } : {}),
+              ...(created.setupScript ? { initialCommand: created.setupScript } : {}),
+            },
+          })
+        );
+        void refreshProjectGitMeta(wtFolder);
+      }
+      return created;
+    }
+    if (projects.isSingleFolderMode) {
+      await projects.registerExternalProject(wtUri, wtName);
+      await projects.assignColors();
+      await branches.refresh(projects.folders);
+      refreshViews();
+      await projects.openInSameWindow({ uri: wtUri, name: wtName, index: 0 });
+      return created;
+    }
+    if (projects.isIsolatedMode) {
+      await projects.registerExternalProject(wtUri, wtName);
+      await projects.assignColors();
+      await branches.refresh(projects.folders);
+      refreshViews();
+      await projects.openInIsolatedWindow({ uri: wtUri, name: wtName, index: 0 });
+      return created;
+    }
+
     const existingFolders = vscode.workspace.workspaceFolders ?? [];
     const alreadyInWs = existingFolders.some((f) => path.resolve(f.uri.fsPath) === path.resolve(created.worktreePath));
     if (!alreadyInWs) {
       vscode.workspace.updateWorkspaceFolders(existingFolders.length, 0, {
         uri: wtUri,
-        name: `${folder.name} (${created.branch})`,
+        name: wtName,
       });
     }
 
@@ -550,7 +589,12 @@ export function activate(context: vscode.ExtensionContext): void {
       if (folder) await historyReader.list(folder.uri.fsPath, folder.uri.toString());
     }
   );
-  const files = new ProjectFiles(context.workspaceState, (root, uri, preview) => openProjectFile(root, uri, preview));
+  const files = new ProjectFiles(
+    context.workspaceState,
+    (root, uri, preview) => openProjectFile(root, uri, preview),
+    () => projects.folders,
+    (uri) => projects.ownerOf(uri)
+  );
   const projectStatus = vscode.window.createStatusBarItem('orcal.activeProject', vscode.StatusBarAlignment.Left, 25);
   projectStatus.name = 'Orcal Active Project';
   projectStatus.command = 'orcal.switchProject';
@@ -833,7 +877,7 @@ export function activate(context: vscode.ExtensionContext): void {
     markIntentionalFileOpen();
     return layout(async () => {
       if (request !== switchRequest || projects.activeId !== id ||
-        vscode.workspace.getWorkspaceFolder(uri)?.uri.toString() !== id) return;
+        projects.ownerOf(uri)?.uri.toString() !== id) return;
       const { group } = await groups.show(id);
       if (request !== switchRequest || !vscode.window.tabGroups.all.includes(group)) return;
       markIntentionalFileOpen();
@@ -845,6 +889,22 @@ export function activate(context: vscode.ExtensionContext): void {
   const select = async (folder: vscode.WorkspaceFolder, { terminal, request, preserveFocus }: ProjectSelection = {}) => {
     const id = folder.uri.toString();
     if (!projects.find(id)) {
+      return;
+    }
+    const currentWindowUris = projects.currentWindowFolders.map(({ uri }) => uri.toString());
+    if (projects.isSingleFolderMode && shouldSwitchWindowFolder('singleFolder', id, currentWindowUris)) {
+      await projects.openInSameWindow(folder);
+      return;
+    }
+    if (
+      projects.isIsolatedMode &&
+      shouldOpenIsolatedWindow(
+        projects.isolationMode,
+        id,
+        currentWindowUris
+      )
+    ) {
+      await projects.openInIsolatedWindow(folder);
       return;
     }
     const isCurrent = () => request === undefined || request === switchRequest;
@@ -865,7 +925,7 @@ export function activate(context: vscode.ExtensionContext): void {
       const destination = group.isActive ? group : (await groups.show(id)).group;
       const input = destination.activeTab?.input;
       if (isCurrent() && !changed && input instanceof vscode.TabInputText &&
-        vscode.workspace.getWorkspaceFolder(input.uri)?.uri.toString() !== id) {
+        projects.ownerOf(input.uri)?.uri.toString() !== id) {
         await projects.revealLastOpenFile(id, destination, preserveFocus);
       }
     }
@@ -944,23 +1004,42 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const removeProject = async (folder: vscode.WorkspaceFolder) => {
     const id = folder.uri.toString();
+    const usesOrcalList = projects.usesGlobalRegistry;
     const count = terminals.list(id).filter(({ status }) => status !== 'unavailable').length;
+    const actionLabel = usesOrcalList ? 'Remove from Orcal List' : 'Remove from Workspace';
     const confirm = await vscode.window.showQuickPick([
       { label: 'Cancel', remove: false },
       {
-        label: 'Remove from Workspace',
+        label: actionLabel,
         description: 'Files stay on disk',
         detail: count ? `${count} Orcal terminal(s) will keep running. You can undo the removal.`
           : 'You can undo the removal from the Command Palette.',
         remove: true
       }
-    ], { title: `Remove “${folder.name}”?`, placeHolder: 'Confirm the workspace change' });
+    ], {
+      title: `Remove “${folder.name}”?`,
+      placeHolder: usesOrcalList ? 'Confirm removing project from Orcal list' : 'Confirm the workspace change'
+    });
     if (!confirm?.remove) return;
     const wasActive = id === projects.activeId;
     await projects.remove(folder);
     const next = projects.find(projects.activeId);
-    if (wasActive && next) await select(next);
-    void vscode.window.showInformationMessage(`Removed “${folder.name}” from this workspace.`, 'Undo').then((choice) => {
+    const switchesWindow = projects.isSingleFolderMode || projects.isIsolatedMode;
+    if (
+      wasActive &&
+      next &&
+      (!switchesWindow ||
+        (projects.currentWindowFolders.length === 1 &&
+          projects.currentWindowFolders[0].uri.toString() === next.uri.toString()))
+    ) {
+      await select(next);
+    }
+    void vscode.window.showInformationMessage(
+      usesOrcalList
+        ? `Removed “${folder.name}” from Orcal Projects.`
+        : `Removed “${folder.name}” from this workspace.`,
+      'Undo'
+    ).then((choice) => {
       if (choice === 'Undo') void vscode.commands.executeCommand('orcal.undoRemoveProject', id);
     });
   };
@@ -1264,7 +1343,7 @@ export function activate(context: vscode.ExtensionContext): void {
       remoteConnect.scheduleBroadcast();
     }),
     vscode.workspace.onDidSaveTextDocument((doc) => {
-      const folder = vscode.workspace.getWorkspaceFolder(doc.uri);
+      const folder = projects.ownerOf(doc.uri);
       if (folder) void refreshProjectGitMeta(folder);
     }),
     branches.onDidChange(() => {
@@ -1468,7 +1547,7 @@ export function activate(context: vscode.ExtensionContext): void {
         ? first
         : (first && typeof first === 'object' && 'uri' in first && first.uri instanceof vscode.Uri ? first.uri : undefined);
       if (!uri) return;
-      const folder = vscode.workspace.getWorkspaceFolder(uri) ?? projects.find(projects.activeId);
+      const folder = projects.ownerOf(uri) ?? projects.find(projects.activeId);
       markIntentionalFileOpen();
       await layout(async () => {
         markIntentionalFileOpen();
@@ -1679,11 +1758,15 @@ export function activate(context: vscode.ExtensionContext): void {
       );
       if (confirm !== 'Remove' && confirm !== 'Force Remove') return;
 
-      // Remove from VS Code workspace folders if present
+      // Remove from VS Code workspace folders if present, or global registry if detached/isolated
       const wsFolders = vscode.workspace.workspaceFolders ?? [];
       const idx = wsFolders.findIndex((f) => path.resolve(f.uri.fsPath) === path.resolve(picked.worktree.path));
       if (idx >= 0) {
         vscode.workspace.updateWorkspaceFolders(idx, 1);
+      }
+      const wtProj = projects.folders.find((f) => path.resolve(f.uri.fsPath) === path.resolve(picked.worktree.path));
+      if (wtProj && projects.usesGlobalRegistry) {
+        await projects.remove(wtProj);
       }
       const mainRepo = (await listGitWorktrees(folder.uri.fsPath)).find((w) => w.isMain)?.path ?? folder.uri.fsPath;
       await removeGitWorktree(mainRepo, picked.worktree.path, confirm === 'Force Remove');
@@ -1750,7 +1833,7 @@ export function activate(context: vscode.ExtensionContext): void {
         void vscode.window.showInformationMessage('Open a file or diff in the editor to send a review comment.');
         return;
       }
-      const folder = vscode.workspace.getWorkspaceFolder(editor.document.uri) ?? projects.find(projects.activeId);
+      const folder = projects.ownerOf(editor.document.uri) ?? projects.find(projects.activeId);
       const relPath = folder ? path.relative(folder.uri.fsPath, editor.document.uri.fsPath) : editor.document.uri.fsPath;
       const sel = editor.selection;
       const startLine = sel.start.line + 1;
@@ -1895,13 +1978,84 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     })),
     projectCommand('orcal.revealProject', 'Reveal a project in Explorer', (folder) => projects.revealInExplorer(folder)),
-    projectCommand('orcal.removeProject', 'Remove a project from this workspace', removeProject),
+    projectCommand('orcal.openProjectInIsolatedWindow', 'Open a project in its own isolated VS Code window', (folder) => projects.openInIsolatedWindow(folder)),
+    vscode.commands.registerCommand('orcal.toggleIsolationMode', () => run(async () => {
+      const currentMode = projects.isolationMode;
+      const choice = await vscode.window.showQuickPick([
+        {
+          label: 'Isolated Window (1 project per window)',
+          description: currentMode === 'isolatedWindow' ? 'Current' : undefined,
+          detail: 'Open each project in its own single-folder window so AI extensions (Claude Code, Codex, Antigravity) and terminals keep running uninterrupted when switching',
+          mode: 'isolatedWindow' as const
+        },
+        {
+          label: 'Single Folder (Same Window)',
+          description: currentMode === 'singleFolder' ? 'Current' : undefined,
+          detail: 'Switch this same VS Code window to open 1 repo at a time (reloads window & restarts agents on switch)',
+          mode: 'singleFolder' as const
+        },
+        {
+          label: 'Detached (No Workspace)',
+          description: currentMode === 'detached' ? 'Current' : undefined,
+          detail: 'Load all projects in Orcal without creating Untitled (Workspace); each terminal/agent runs in its own repo folder',
+          mode: 'detached' as const
+        },
+        {
+          label: 'Workspace (Multi-root)',
+          description: currentMode === 'workspace' ? 'Current' : undefined,
+          detail: 'Group projects in one VS Code multi-root workspace (legacy behavior)',
+          mode: 'workspace' as const
+        }
+      ], {
+        title: 'Orcal Project Mode',
+        placeHolder: 'Choose how Orcal manages multiple projects'
+      });
+      if (!choice || choice.mode === currentMode) return;
+      await projects.setIsolationMode(choice.mode);
+      await projects.syncWorkspaceIntoGlobalRegistry();
+      await projects.assignColors();
+      await branches.refresh(projects.folders);
+      refreshViews();
+      if (choice.mode === 'isolatedWindow' && projects.currentWindowFolders.length > 1) {
+        const target = projects.find(projects.activeId) ?? projects.currentWindowFolders[0];
+        void vscode.window.showInformationMessage(
+          `Orcal switched to Isolated Window mode. Open “${target.name}” in its own single-folder window now to leave the multi-root workspace?`,
+          'Open Active Project'
+        ).then((btn) => {
+          if (btn === 'Open Active Project') {
+            void projects.openInIsolatedWindow(target);
+          }
+        });
+      } else if (choice.mode === 'singleFolder' && projects.currentWindowFolders.length > 1) {
+        const target = projects.find(projects.activeId) ?? projects.currentWindowFolders[0];
+        void vscode.window.showInformationMessage(
+          `Orcal switched to Single Folder mode. Open “${target.name}” as a single folder in this window now to leave the multi-root workspace?`,
+          'Open Active Project'
+        ).then((btn) => {
+          if (btn === 'Open Active Project') {
+            void projects.openInSameWindow(target);
+          }
+        });
+      } else if (choice.mode === 'detached' && projects.currentWindowFolders.length > 1) {
+        void vscode.window.showInformationMessage(
+          'Orcal switched to No-Workspace mode. Close the current multi-root workspace to keep your projects in Orcal without Untitled (Workspace)?',
+          'Close Multi-root Workspace'
+        ).then((btn) => {
+          if (btn === 'Close Multi-root Workspace') {
+            void vscode.commands.executeCommand('workbench.action.closeFolder');
+          }
+        });
+      }
+    })),
+    projectCommand('orcal.removeProject', 'Remove a project from Orcal', removeProject),
     vscode.commands.registerCommand('orcal.projectActions', (id: string) => run(async () => {
       const folder = projects.find(id);
       if (!folder) return;
       const meta = projectGitMeta.get(id);
+      const usesOrcalList = projects.usesGlobalRegistry;
       const choice = await vscode.window.showQuickPick([
-        { label: 'Hide from Orcal Projects', description: 'Keep the folder in the workspace', action: 'hide' },
+        { label: 'Hide from Orcal Projects', description: usesOrcalList ? 'Keep in global registry' : 'Keep the folder in the workspace', action: 'hide' },
+        { label: 'Open in Isolated Window', description: 'Single-project window for AI extensions', action: 'openIsolated' },
         { label: 'Change Project Color…', action: 'color' },
         { label: projects.isPinned(id) ? 'Unpin Project' : 'Pin Project', action: 'pin' },
         { label: 'New Parallel Git Worktree…', description: 'Isolated branch + setup script + agent', action: 'worktree' },
@@ -1909,8 +2063,9 @@ export function activate(context: vscode.ExtensionContext): void {
         { label: 'Review Changes (Diff)…', description: meta?.changedFilesCount ? `${meta.changedFilesCount} changed` : undefined, action: 'diff' },
         { label: 'Git Commit, PR & CI Status…', action: 'pr' },
         { label: 'Reveal in VS Code Explorer', action: 'reveal' },
-        { label: 'Remove from Workspace…', description: 'Keep the files and running terminals', action: 'remove' }
+        { label: usesOrcalList ? 'Remove from Orcal List…' : 'Remove from Workspace…', description: 'Keep the files and running terminals', action: 'remove' }
       ], { title: folder.name, placeHolder: 'Choose a project action' });
+      if (choice?.action === 'openIsolated') await projects.openInIsolatedWindow(folder);
       if (choice?.action === 'remove') await layout(() => removeProject(folder));
       if (choice?.action === 'color') await projects.chooseColor(folder);
       if (choice?.action === 'pin') await layout(() => projects.togglePin(id));
@@ -1923,7 +2078,16 @@ export function activate(context: vscode.ExtensionContext): void {
         await layout(async () => {
           if (projects.find(id)) await projects.setHidden(id, true);
           const next = projects.visibleFolders[0];
-          if (projects.activeId === id && next) await select(next);
+          const switchesWindow = projects.isSingleFolderMode || projects.isIsolatedMode;
+          if (
+            projects.activeId === id &&
+            next &&
+            (!switchesWindow ||
+              (projects.currentWindowFolders.length === 1 &&
+                projects.currentWindowFolders[0].uri.toString() === next.uri.toString()))
+          ) {
+            await select(next);
+          }
         });
       }
     })),
@@ -1942,6 +2106,7 @@ export function activate(context: vscode.ExtensionContext): void {
       if (!await projects.restoreRemoved(id)) void vscode.window.showInformationMessage('There is no project removal to undo.');
     })),
     vscode.workspace.onDidChangeWorkspaceFolders(() => void run(async () => {
+      await projects.syncWorkspaceIntoGlobalRegistry();
       await projects.assignColors();
       await branches.refresh(projects.folders);
       files.refresh();
@@ -1949,6 +2114,14 @@ export function activate(context: vscode.ExtensionContext): void {
     })),
     vscode.workspace.onDidGrantWorkspaceTrust(() => remoteConnect.scheduleBroadcast()),
     vscode.workspace.onDidChangeConfiguration((event) => {
+      if (event.affectsConfiguration('orcal.projects.isolationMode')) {
+        void run(async () => {
+          await projects.syncIsolationModeFromSettings();
+          await projects.syncWorkspaceIntoGlobalRegistry();
+          await projects.assignColors();
+          await branches.refresh(projects.folders);
+        });
+      }
       if (event.affectsConfiguration('orcal.terminal')) {
         view.refresh();
       }
@@ -2048,7 +2221,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
         if ((openedInSameGroup || openedInNewSplitGroup) && behavior !== 'off') {
           const extracted = opened.map(extractTabFile);
-          const workspaceRoots = (vscode.workspace.workspaceFolders ?? [])
+          const workspaceRoots = projects.folders
             .filter(({ uri }) => uri.scheme === 'file')
             .map(({ uri }) => uri.fsPath);
 
@@ -2108,7 +2281,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 observeTabs();
                 return;
               }
-              const ownerFolder = vscode.workspace.getWorkspaceFolder(firstUri);
+              const ownerFolder = projects.ownerOf(firstUri);
               let destination = vscode.window.tabGroups.all.find((g) => g.viewColumn === prevGroupColumn);
               if (ownerFolder && projects.find(ownerFolder.uri.toString())) {
                 const ownerId = ownerFolder.uri.toString();
@@ -2147,6 +2320,11 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   void layout(async () => {
+    const focusOrcalAfterSwitch = await projects.consumePendingOrcalFocus();
+    if (focusOrcalAfterSwitch) {
+      await vscode.commands.executeCommand('orcal.projects.focus', { preserveFocus: true });
+    }
+    await projects.syncWorkspaceIntoGlobalRegistry();
     await projects.assignColors();
     await branches.refresh(projects.folders);
     void refreshProjectGitMeta();
@@ -2166,11 +2344,18 @@ export function activate(context: vscode.ExtensionContext): void {
       await groups.finishTerminalRestore(originalGroup);
     }
     const selected = projects.find(projects.activeId);
-    if (selected && terminals.list(selected.uri.toString()).some((session) => session.status !== 'unavailable')) {
+    const switchesWindow = projects.isSingleFolderMode || projects.isIsolatedMode;
+    if (
+      selected &&
+      terminals.list(selected.uri.toString()).some((session) => session.status !== 'unavailable') &&
+      (!switchesWindow ||
+        (projects.currentWindowFolders.length === 1 &&
+          projects.currentWindowFolders[0].uri.toString() === selected.uri.toString()))
+    ) {
       await select(selected);
     }
     observeTabs();
-    if (vscode.workspace.workspaceFile?.scheme === 'file') {
+    if (focusOrcalAfterSwitch || vscode.workspace.workspaceFile?.scheme === 'file') {
       await vscode.commands.executeCommand('orcal.projects.focus', { preserveFocus: true });
     }
     // Ids reported just before the window closed must be known before resuming.

@@ -19,6 +19,7 @@ button:focus-visible, input:focus-visible {
 .remote-bar {
   display: flex;
   align-items: center;
+  gap: 6px;
   margin-bottom: 8px;
 }
 .connect-btn {
@@ -26,13 +27,18 @@ button:focus-visible, input:focus-visible {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  width: 100%;
+  flex: 1 1 auto;
+  width: auto;
   padding: 5px 10px;
   border: 1px solid var(--vscode-button-border, transparent);
   border-radius: 3px;
   background: var(--vscode-button-secondaryBackground);
   color: var(--vscode-button-secondaryForeground);
   font-weight: 500;
+}
+.isolation-btn {
+  flex: 0 0 auto;
+  padding: 5px 8px;
 }
 .connect-btn:hover {
   background: var(--vscode-button-secondaryHoverBackground);
@@ -451,5 +457,11 @@ body > * { flex: none; }
   padding: 8px 6px;
   text-align: center;
   font-size: 0.85em;
+  color: var(--vscode-descriptionForeground);
+}
+.isolated-badge {
+  flex: 0 0 auto;
+  margin-left: 4px;
+  font-size: 0.78em;
   color: var(--vscode-descriptionForeground);
 }

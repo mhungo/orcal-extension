@@ -20,6 +20,7 @@ import {
 } from './agentSessions';
 import type { HookSession } from './sessionHooks';
 import { readOmpSessionId } from './ompSession';
+import { findOwningProjectUri } from './projectRegistry';
 
 const projectTag = 'ORCAL_PROJECT_ID';
 const sessionTag = 'ORCAL_TERMINAL_ID';
@@ -113,8 +114,22 @@ export class ProjectTerminals implements vscode.Disposable {
   private readonly running = new WeakMap<vscode.Terminal, Set<vscode.TerminalShellExecution>>();
   private readonly namedAtCwd = new WeakMap<vscode.Terminal, string | undefined>();
 
-  constructor(private readonly state: vscode.Memento) {
+  constructor(
+    private readonly state: vscode.Memento,
+    private readonly getFolders: () => readonly vscode.WorkspaceFolder[] = () =>
+      (vscode.workspace.workspaceFolders ?? [])
+  ) {
     this.records = state.get<TerminalRecord[]>(stateKey, []);
+  }
+
+  private findOwner(uri: vscode.Uri): vscode.WorkspaceFolder | undefined {
+    if (uri.scheme !== 'file') return undefined;
+    const folders = this.getFolders();
+    const ownerUri = findOwningProjectUri(
+      uri.fsPath,
+      folders.map((folder) => ({ uri: folder.uri.toString(), fsPath: folder.uri.fsPath }))
+    );
+    return ownerUri ? folders.find((folder) => folder.uri.toString() === ownerUri) : undefined;
   }
 
   dispose(): void {
@@ -377,7 +392,7 @@ export class ProjectTerminals implements vscode.Disposable {
       const counts = new Map<string, number>();
       for (const { input } of group.tabs) {
         if (!(input instanceof vscode.TabInputText)) continue;
-        const folder = vscode.workspace.getWorkspaceFolder(input.uri);
+        const folder = this.findOwner(input.uri);
         if (!folder) continue;
         const key = projectKey(folder.uri.toString());
         counts.set(key, (counts.get(key) ?? 0) + 1);
@@ -388,7 +403,7 @@ export class ProjectTerminals implements vscode.Disposable {
     const inferTerminalCwdProjectKey = (terminal: vscode.Terminal): string | undefined => {
       const cwd = terminal.shellIntegration?.cwd;
       if (!cwd) return undefined;
-      const folder = vscode.workspace.getWorkspaceFolder(cwd);
+      const folder = this.findOwner(cwd);
       return folder ? projectKey(folder.uri.toString()) : undefined;
     };
 
@@ -685,8 +700,8 @@ export class ProjectTerminals implements vscode.Disposable {
     if (options.sessionId && (!options.reopen || !saved)) throw new Error('This terminal is no longer available.');
 
     const stat = await vscode.workspace.fs.stat(folder.uri);
-    if (!(stat.type & vscode.FileType.Directory) || !vscode.workspace.workspaceFolders?.some(({ uri }) => uri.toString() === folder.uri.toString())) {
-      throw new Error('The project folder is no longer in this workspace.');
+    if (!(stat.type & vscode.FileType.Directory) || !this.getFolders().some(({ uri }) => uri.toString() === folder.uri.toString())) {
+      throw new Error('The project folder is no longer in Orcal Projects.');
     }
 
     const titleSuffix = options.agent ? getAgentDefaultTitleSuffix(options.agent.kind) : 'Orcal';
@@ -846,7 +861,7 @@ export class ProjectTerminals implements vscode.Disposable {
     if (!entry || !agent?.wasRunning || !agent.sessionId) return;
     const { record } = entry;
     const projectId = this.resolveProjectId(record.project);
-    const folder = vscode.workspace.workspaceFolders?.find(({ uri }) => uri.toString() === projectId);
+    const folder = this.getFolders().find(({ uri }) => uri.toString() === projectId);
     const automatic = record.autoTitle === record.name ||
       (!record.originalName && Boolean(folder) && record.name.startsWith(`${folder!.name} · `));
     if (!automatic || terminal.name !== record.name) return;
@@ -1107,7 +1122,7 @@ export class ProjectTerminals implements vscode.Disposable {
     const resumeCmd = buildAgentResumeCommand(agent, terminal.state.shell);
     const projectId = this.resolveProjectId(record.project);
     const folder = projectId
-      ? (vscode.workspace.workspaceFolders ?? []).find(({ uri }) => uri.toString() === projectId)
+      ? this.getFolders().find(({ uri }) => uri.toString() === projectId)
       : undefined;
     if (!folder || folder.uri.scheme !== 'file') {
       return resumeCmd;
@@ -1341,7 +1356,7 @@ export class ProjectTerminals implements vscode.Disposable {
   private resolveProjectId(key: string): string | undefined {
     const cached = this.projectIds.get(key);
     if (cached) return cached;
-    const folder = (vscode.workspace.workspaceFolders ?? []).find(
+    const folder = this.getFolders().find(
       ({ uri }) => uri.scheme === 'file' && projectKey(uri.toString()) === key
     );
     if (folder) {

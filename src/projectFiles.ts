@@ -70,7 +70,11 @@ export class ProjectFiles implements
 
   constructor(
     private readonly state: vscode.Memento,
-    private readonly openInProject: (root: vscode.Uri, uri: vscode.Uri, preview?: boolean) => Promise<void>
+    private readonly openInProject: (root: vscode.Uri, uri: vscode.Uri, preview?: boolean) => Promise<void>,
+    private readonly getFolders: () => readonly vscode.WorkspaceFolder[] = () =>
+      (vscode.workspace.workspaceFolders ?? []),
+    private readonly findOwner: (uri: vscode.Uri) => vscode.WorkspaceFolder | undefined = (uri) =>
+      vscode.workspace.getWorkspaceFolder(uri)
   ) {}
 
   setProject(project: vscode.WorkspaceFolder | undefined): void {
@@ -198,9 +202,9 @@ export class ProjectFiles implements
   async delete(entry: FileEntry): Promise<void> {
     const { root, uri } = this.requireLocation(entry);
     if (!entry || uri.path === root.path) return;
-    if (vscode.workspace.workspaceFolders?.some((folder) =>
+    if (this.getFolders().some((folder) =>
       folder.uri.path === uri.path || folder.uri.path.startsWith(`${uri.path}/`))) {
-      throw new Error('Remove the nested workspace folder before deleting this directory.');
+      throw new Error('Remove the nested project folder before deleting this directory.');
     }
     const confirm = 'Move to Trash';
     const choice = await vscode.window.showWarningMessage(
@@ -312,10 +316,10 @@ export class ProjectFiles implements
     if (!name || name === original || !this.isCurrent(root)) return;
     const target = vscode.Uri.joinPath(parentUri(uri), name);
     if (!this.belongsTo(target, root)) throw new Error('Choose a name within the active project.');
-    // A directory may contain another registered workspace folder.
-    if (entry.directory && vscode.workspace.workspaceFolders?.some((folder) =>
+    // A directory may contain another registered project folder.
+    if (entry.directory && this.getFolders().some((folder) =>
       folder.uri.path === uri.path || folder.uri.path.startsWith(`${uri.path}/`))) {
-      throw new Error('Remove the nested workspace folder before renaming this directory.');
+      throw new Error('Remove the nested project folder before renaming this directory.');
     }
     const edit = new vscode.WorkspaceEdit();
     edit.renameFile(uri, target, { overwrite: false, ignoreIfExists: false });
@@ -342,7 +346,7 @@ export class ProjectFiles implements
   private belongsTo(uri: vscode.Uri, root: vscode.Uri): boolean {
     return uri.scheme === root.scheme && uri.authority === root.authority &&
       (uri.path === root.path || uri.path.startsWith(root.path.endsWith('/') ? root.path : `${root.path}/`)) &&
-      vscode.workspace.getWorkspaceFolder(uri)?.uri.toString() === root.toString();
+      this.findOwner(uri)?.uri.toString() === root.toString();
   }
 
   private requireLocation(entry?: FileEntry): { root: vscode.Uri; uri: vscode.Uri } {

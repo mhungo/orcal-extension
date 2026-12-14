@@ -1,7 +1,23 @@
 import * as vscode from 'vscode';
 import { posix, relative, sep } from 'node:path';
+import {
+  chooseIsolatedOpenOptions,
+  evaluatePendingOrcalFocus,
+  findOwningProjectUri,
+  insertRegisteredProject,
+  isFolderInWorkspace,
+  mergeRegisteredProjects,
+  normalizeIsolationMode,
+  removeRegisteredProject,
+  type PendingOrcalFocus,
+  type ProjectIsolationMode,
+  type RegisteredProject
+} from './projectRegistry';
 
 const activeProjectKey = 'orcal.activeProject';
+const globalProjectsKey = 'orcal.globalProjects';
+const isolationModeKey = 'orcal.isolationMode';
+const pendingOrcalFocusKey = 'orcal.pendingFocusOnOpen';
 const hiddenProjectsKey = 'orcal.hiddenProjects';
 const removedProjectsKey = 'orcal.removedProjects';
 const recentProjectsKey = 'orcal.recentProjects';
@@ -47,26 +63,149 @@ interface RemovedProject {
 export class Projects {
   private changingFolders = false;
 
-  constructor(private readonly state: vscode.Memento) {}
+  constructor(
+    private readonly state: vscode.Memento,
+    private readonly globalState?: vscode.Memento
+  ) {}
 
-  get folders(): vscode.WorkspaceFolder[] {
+  get isolationMode(): ProjectIsolationMode {
+    const cfg = vscode.workspace.getConfiguration('orcal.projects');
+    const inspected = cfg.inspect<string>('isolationMode');
+    const configured =
+      inspected?.workspaceFolderValue ??
+      inspected?.workspaceValue ??
+      inspected?.globalValue;
+    if (configured !== undefined) {
+      return normalizeIsolationMode(configured);
+    }
+    return normalizeIsolationMode(this.globalState?.get<string>(isolationModeKey));
+  }
+
+  async setIsolationMode(mode: ProjectIsolationMode): Promise<void> {
+    await this.globalState?.update(isolationModeKey, mode);
+    try {
+      await vscode.workspace
+        .getConfiguration('orcal.projects')
+        .update('isolationMode', mode, vscode.ConfigurationTarget.Global);
+    } catch {
+      // Fallback to globalState when workbench configuration schema is not yet
+      // reloaded after installing a new VSIX or when settings.json is unwritable.
+    }
+  }
+
+  async syncIsolationModeFromSettings(): Promise<void> {
+    const cfg = vscode.workspace.getConfiguration('orcal.projects');
+    const inspected = cfg.inspect<string>('isolationMode');
+    const configured =
+      inspected?.workspaceFolderValue ??
+      inspected?.workspaceValue ??
+      inspected?.globalValue;
+    if (configured !== undefined) {
+      await this.globalState?.update(isolationModeKey, normalizeIsolationMode(configured));
+    }
+  }
+
+  get isSingleFolderMode(): boolean {
+    return this.isolationMode === 'singleFolder' && Boolean(this.globalState);
+  }
+
+  get isDetachedMode(): boolean {
+    return this.isolationMode === 'detached' && Boolean(this.globalState);
+  }
+
+  get isIsolatedMode(): boolean {
+    return this.isolationMode === 'isolatedWindow' && Boolean(this.globalState);
+  }
+
+  get usesGlobalRegistry(): boolean {
+    return (
+      this.isolationMode === 'singleFolder' ||
+      this.isolationMode === 'detached' ||
+      this.isolationMode === 'isolatedWindow'
+    ) && Boolean(this.globalState);
+  }
+
+  private get metaState(): vscode.Memento {
+    return this.usesGlobalRegistry && this.globalState ? this.globalState : this.state;
+  }
+
+  get currentWindowFolders(): vscode.WorkspaceFolder[] {
     return (vscode.workspace.workspaceFolders ?? []).filter(({ uri }) => uri.scheme === 'file');
   }
 
+  isInCurrentWindow(id: string): boolean {
+    return isFolderInWorkspace(id, this.currentWindowFolders.map(({ uri }) => uri.toString()));
+  }
+
+  async syncWorkspaceIntoGlobalRegistry(): Promise<void> {
+    if (!this.globalState) return;
+    const existing = this.globalState.get<RegisteredProject[]>(globalProjectsKey, []);
+    const current = this.currentWindowFolders.map((folder) => ({
+      uri: folder.uri.toString(),
+      name: folder.name
+    }));
+    const merged = mergeRegisteredProjects(existing, current);
+    const changed =
+      merged.length !== existing.length ||
+      merged.some((item, index) => existing[index]?.uri !== item.uri || existing[index]?.name !== item.name);
+    if (changed) {
+      await this.globalState.update(globalProjectsKey, merged);
+    }
+  }
+
+  async registerExternalProject(uri: vscode.Uri, name?: string): Promise<void> {
+    if (!this.globalState || uri.scheme !== 'file') return;
+    const existing = this.globalState.get<RegisteredProject[]>(globalProjectsKey, []);
+    const entry: RegisteredProject = {
+      uri: uri.toString(),
+      name: name?.trim() || posix.basename(uri.path) || uri.fsPath
+    };
+    const merged = mergeRegisteredProjects(existing, [entry]);
+    if (merged.length !== existing.length) {
+      await this.globalState.update(globalProjectsKey, merged);
+    }
+  }
+
+  get folders(): vscode.WorkspaceFolder[] {
+    const current = this.currentWindowFolders;
+    if (!this.usesGlobalRegistry || !this.globalState) {
+      return current;
+    }
+    const byId = new Map(current.map((folder) => [folder.uri.toString(), folder]));
+    const registered = this.globalState.get<RegisteredProject[]>(globalProjectsKey, []);
+    const merged = mergeRegisteredProjects(
+      registered,
+      current.map((folder) => ({ uri: folder.uri.toString(), name: folder.name }))
+    );
+    return merged.map((entry, index) => {
+      const live = byId.get(entry.uri);
+      if (live) return live;
+      const uri = vscode.Uri.parse(entry.uri);
+      return {
+        uri,
+        name: entry.name || posix.basename(uri.path) || uri.fsPath,
+        index
+      };
+    });
+  }
+
   get activeId(): string | undefined {
+    if ((this.isSingleFolderMode || this.isIsolatedMode) && this.currentWindowFolders.length === 1) {
+      return this.currentWindowFolders[0].uri.toString();
+    }
     const saved = this.state.get<string>(activeProjectKey);
     return this.find(saved)?.uri.toString() ?? this.visibleFolders[0]?.uri.toString() ?? this.folders[0]?.uri.toString();
   }
 
   get visibleFolders(): vscode.WorkspaceFolder[] {
-    const hidden = this.state.get<string[]>(hiddenProjectsKey, []);
-    const pinned = new Set(this.state.get<string[]>(pinnedProjectsKey, []));
+    const hidden = this.metaState.get<string[]>(hiddenProjectsKey, []);
+    const pinned = new Set(this.metaState.get<string[]>(pinnedProjectsKey, []));
     return this.folders.filter((folder) => !hidden.includes(folder.uri.toString()))
       .sort((left, right) => Number(pinned.has(right.uri.toString())) - Number(pinned.has(left.uri.toString())));
   }
 
   isPinned(id: string): boolean {
-    return this.state.get<string[]>(pinnedProjectsKey, []).includes(id);
+    return this.metaState.get<string[]>(pinnedProjectsKey, []).includes(id);
   }
 
   get compact(): boolean {
@@ -78,11 +217,11 @@ export class Projects {
   }
 
   color(id: string): ProjectColor {
-    return this.state.get<Record<string, ProjectColor>>(projectColorsKey, {})[id] ?? projectColors[0];
+    return this.metaState.get<Record<string, ProjectColor>>(projectColorsKey, {})[id] ?? projectColors[0];
   }
 
   async assignColors(): Promise<void> {
-    const saved = this.state.get<Record<string, ProjectColor>>(projectColorsKey, {});
+    const saved = this.metaState.get<Record<string, ProjectColor>>(projectColorsKey, {});
     const colors = { ...saved };
     const ids = this.folders.map(({ uri }) => uri.toString());
     const usage = new Map<ProjectColor, number>(projectColors.map((color) => [color, 0]));
@@ -98,7 +237,7 @@ export class Projects {
       usage.set(color, usage.get(color)! + 1);
       changed = true;
     }
-    if (changed) await this.state.update(projectColorsKey, colors);
+    if (changed) await this.metaState.update(projectColorsKey, colors);
   }
 
   async chooseColor(folder: vscode.WorkspaceFolder): Promise<void> {
@@ -118,13 +257,13 @@ export class Projects {
       : all;
     const selected = await vscode.window.showQuickPick(palette, { title: `Project Color · ${folder.name}` });
     if (!selected || !this.find(id)) return;
-    const saved = this.state.get<Record<string, ProjectColor>>(projectColorsKey, {});
-    await this.state.update(projectColorsKey, { ...saved, [id]: selected.color });
+    const saved = this.metaState.get<Record<string, ProjectColor>>(projectColorsKey, {});
+    await this.metaState.update(projectColorsKey, { ...saved, [id]: selected.color });
   }
 
   async togglePin(id: string): Promise<void> {
-    const pinned = this.state.get<string[]>(pinnedProjectsKey, []);
-    await this.state.update(pinnedProjectsKey, pinned.includes(id) ? pinned.filter((value) => value !== id) : [...pinned, id]);
+    const pinned = this.metaState.get<string[]>(pinnedProjectsKey, []);
+    await this.metaState.update(pinnedProjectsKey, pinned.includes(id) ? pinned.filter((value) => value !== id) : [...pinned, id]);
   }
 
   get previous(): vscode.WorkspaceFolder | undefined {
@@ -133,7 +272,7 @@ export class Projects {
 
   get recentFolders(): vscode.WorkspaceFolder[] {
     const accessible = new Map(this.visibleFolders.map((folder) => [folder.uri.toString(), folder]));
-    return this.state.get<string[]>(recentProjectsKey, []).flatMap((id) => {
+    return this.metaState.get<string[]>(recentProjectsKey, []).flatMap((id) => {
       const folder = accessible.get(id);
       return folder ? [folder] : [];
     });
@@ -152,23 +291,23 @@ export class Projects {
   }
 
   get hiddenFolders(): vscode.WorkspaceFolder[] {
-    const hidden = this.state.get<string[]>(hiddenProjectsKey, []);
+    const hidden = this.metaState.get<string[]>(hiddenProjectsKey, []);
     return this.folders.filter((folder) => hidden.includes(folder.uri.toString()));
   }
 
   async setHidden(id: string, hide: boolean): Promise<void> {
-    const hidden = new Set(this.state.get<string[]>(hiddenProjectsKey, []));
+    const hidden = new Set(this.metaState.get<string[]>(hiddenProjectsKey, []));
     if (hide) hidden.add(id);
     else hidden.delete(id);
-    await this.state.update(hiddenProjectsKey, [...hidden]);
+    await this.metaState.update(hiddenProjectsKey, [...hidden]);
   }
 
   async setActive(id: string): Promise<void> {
     if (this.find(id)) {
-      const recent = this.state.get<string[]>(recentProjectsKey, []);
+      const recent = this.metaState.get<string[]>(recentProjectsKey, []);
       const previous = this.activeId;
       const ordered = [...new Set([id, ...(previous ? [previous] : []), ...recent])].slice(0, 100);
-      if (ordered.join('\n') !== recent.join('\n')) await this.state.update(recentProjectsKey, ordered);
+      if (ordered.join('\n') !== recent.join('\n')) await this.metaState.update(recentProjectsKey, ordered);
       await this.setState(activeProjectKey, id);
     }
   }
@@ -210,20 +349,44 @@ export class Projects {
       return;
     }
 
-    const existing = vscode.workspace.workspaceFolders ?? [];
+    const useGlobal = this.usesGlobalRegistry;
+    const existing = useGlobal ? this.folders : (vscode.workspace.workspaceFolders ?? []);
     const known = new Set(existing.map(({ uri }) => uri.toString()));
-    const additions = [];
+    const additions: Array<{ uri: vscode.Uri; name: string }> = [];
     for (const uri of selected) {
       if (uri.scheme === 'file' && !known.has(uri.toString())) {
         known.add(uri.toString());
-        additions.push({ uri });
+        additions.push({ uri, name: posix.basename(uri.path) || uri.fsPath });
       }
     }
-    if (additions.length) {
-      await this.updateFolders(existing.length, 0, additions);
-    } else {
-      void vscode.window.showInformationMessage('The selected folders are already in this workspace.');
+    if (!additions.length) {
+      void vscode.window.showInformationMessage(
+        useGlobal
+          ? 'The selected folders are already in Orcal Projects.'
+          : 'The selected folders are already in this workspace.'
+      );
+      return;
     }
+
+    if (useGlobal && this.globalState) {
+      const current = this.globalState.get<RegisteredProject[]>(globalProjectsKey, []);
+      const merged = mergeRegisteredProjects(
+        current,
+        additions.map((item) => ({ uri: item.uri.toString(), name: item.name }))
+      );
+      await this.globalState.update(globalProjectsKey, merged);
+      await this.assignColors();
+      if (this.isSingleFolderMode && this.currentWindowFolders.length === 0) {
+        await this.openInSameWindow({ uri: additions[0].uri, name: additions[0].name, index: 0 });
+      } else if (this.isIsolatedMode && this.currentWindowFolders.length === 0) {
+        await this.openInIsolatedWindow({ uri: additions[0].uri, name: additions[0].name, index: 0 });
+      } else if (!this.state.get<string>(activeProjectKey)) {
+        await this.setActive(additions[0].uri.toString());
+      }
+      return;
+    }
+
+    await this.updateFolders(existing.length, 0, additions.map(({ uri }) => ({ uri })));
   }
 
   async scan(rootUri?: vscode.Uri): Promise<void> {
@@ -259,14 +422,15 @@ export class Projects {
       else discovered.push({ uri: dir, markers: [] });
     }
 
-    const existing = vscode.workspace.workspaceFolders ?? [];
+    const useGlobal = this.usesGlobalRegistry;
+    const existing = useGlobal ? this.folders : (vscode.workspace.workspaceFolders ?? []);
     const known = new Set(existing.map(({ uri }) => uri.toString()));
     const candidates = discovered
       .filter(({ uri }) => !known.has(uri.toString()))
       .sort((a, b) => byPath.compare(relative(root.fsPath, a.uri.fsPath), relative(root.fsPath, b.uri.fsPath)));
     if (!candidates.length) {
       void vscode.window.showInformationMessage(discovered.length
-        ? 'All discovered folders are already in this workspace.'
+        ? (useGlobal ? 'All discovered folders are already in Orcal Projects.' : 'All discovered folders are already in this workspace.')
         : 'No project folders were found in the selected folder.');
       return;
     }
@@ -284,19 +448,82 @@ export class Projects {
         canPickMany: true,
         matchOnDescription: true,
         title: 'Add Scanned Projects',
-        placeHolder: 'Select project folders to add to this workspace'
+        placeHolder: useGlobal
+          ? 'Select project folders to add to Orcal Projects'
+          : 'Select project folders to add to this workspace'
       }
     );
     if (!picked?.length) return;
 
-    const current = vscode.workspace.workspaceFolders ?? [];
+    const current = useGlobal ? this.folders : (vscode.workspace.workspaceFolders ?? []);
     const currentKnown = new Set(current.map(({ uri }) => uri.toString()));
     const additions = picked
       .filter(({ uri }) => uri.scheme === 'file' && !currentKnown.has(uri.toString()) && currentKnown.add(uri.toString()))
-      .map(({ uri }) => ({ uri }));
-    if (additions.length) {
-      await this.updateFolders(current.length, 0, additions);
+      .map(({ uri }) => ({ uri, name: posix.basename(uri.path) || uri.fsPath }));
+    if (!additions.length) return;
+
+    if (useGlobal && this.globalState) {
+      const stored = this.globalState.get<RegisteredProject[]>(globalProjectsKey, []);
+      const merged = mergeRegisteredProjects(
+        stored,
+        additions.map((item) => ({ uri: item.uri.toString(), name: item.name }))
+      );
+      await this.globalState.update(globalProjectsKey, merged);
+      await this.assignColors();
+      if (this.isSingleFolderMode && this.currentWindowFolders.length === 0) {
+        await this.openInSameWindow({ uri: additions[0].uri, name: additions[0].name, index: 0 });
+      } else if (this.isIsolatedMode && this.currentWindowFolders.length === 0) {
+        await this.openInIsolatedWindow({ uri: additions[0].uri, name: additions[0].name, index: 0 });
+      } else if (!this.state.get<string>(activeProjectKey)) {
+        await this.setActive(additions[0].uri.toString());
+      }
+      return;
     }
+
+    await this.updateFolders(current.length, 0, additions.map(({ uri }) => ({ uri })));
+  }
+
+  private async markPendingOrcalFocus(uri: vscode.Uri): Promise<void> {
+    await this.globalState?.update(pendingOrcalFocusKey, {
+      uri: uri.toString(),
+      expiresAt: Date.now() + 30_000
+    } satisfies PendingOrcalFocus);
+  }
+
+  async consumePendingOrcalFocus(): Promise<boolean> {
+    const pending = this.globalState?.get<PendingOrcalFocus>(pendingOrcalFocusKey);
+    const { shouldFocus, shouldClear } = evaluatePendingOrcalFocus(
+      pending,
+      this.currentWindowFolders.map(({ uri }) => uri.toString()),
+      Date.now()
+    );
+    if (shouldClear) {
+      await this.globalState?.update(pendingOrcalFocusKey, undefined);
+    }
+    return shouldFocus;
+  }
+
+  async openInSameWindow(folder: vscode.WorkspaceFolder): Promise<void> {
+    if (vscode.env.remoteName) {
+      void vscode.window.showInformationMessage('Open a local VS Code window to switch project folders.');
+      return;
+    }
+    await this.registerExternalProject(folder.uri, folder.name);
+    await this.markPendingOrcalFocus(folder.uri);
+    await vscode.commands.executeCommand('vscode.openFolder', folder.uri, { forceNewWindow: false });
+  }
+
+  async openInIsolatedWindow(folder: vscode.WorkspaceFolder): Promise<void> {
+    if (vscode.env.remoteName) {
+      void vscode.window.showInformationMessage('Open a local VS Code window to open a project in an isolated window.');
+      return;
+    }
+    await this.registerExternalProject(folder.uri, folder.name);
+    const { forceNewWindow } = chooseIsolatedOpenOptions(
+      this.currentWindowFolders.map(({ uri }) => uri.toString())
+    );
+    await this.markPendingOrcalFocus(folder.uri);
+    await vscode.commands.executeCommand('vscode.openFolder', folder.uri, { forceNewWindow });
   }
 
   async openWorkspace(targetUri?: vscode.Uri): Promise<void> {
@@ -352,20 +579,26 @@ export class Projects {
     const current = this.find(folder.uri.toString());
     if (!current) return;
     const id = current.uri.toString();
-    const previous = this.state.get<RemovedProject[]>(removedProjectsKey, []);
-    await this.state.update(removedProjectsKey, [
+    const previous = this.metaState.get<RemovedProject[]>(removedProjectsKey, []);
+    await this.metaState.update(removedProjectsKey, [
       ...previous.filter((entry) => entry.id !== id), { id, name: current.name, index: current.index }
     ]);
+    if (this.usesGlobalRegistry && this.globalState) {
+      const registered = this.globalState.get<RegisteredProject[]>(globalProjectsKey, []);
+      const { next } = removeRegisteredProject(registered, id);
+      await this.globalState.update(globalProjectsKey, next);
+      return;
+    }
     try {
       await this.updateFolders(current.index, 1, []);
     } catch (error) {
-      await this.state.update(removedProjectsKey, previous);
+      await this.metaState.update(removedProjectsKey, previous);
       throw error;
     }
   }
 
   async restoreRemoved(id?: string): Promise<boolean> {
-    const removed = this.state.get<RemovedProject[]>(removedProjectsKey, []);
+    const removed = this.metaState.get<RemovedProject[]>(removedProjectsKey, []);
     const entry = id ? removed.find((item) => item.id === id) : removed.at(-1);
     if (!entry) return false;
     if (!this.find(entry.id)) {
@@ -374,12 +607,33 @@ export class Projects {
       if (!stat || !(stat.type & vscode.FileType.Directory)) {
         throw new Error(`The project folder no longer exists at ${uri.fsPath}.`);
       }
-      const index = Math.min(entry.index, vscode.workspace.workspaceFolders?.length ?? 0);
-      await this.updateFolders(index, 0, [{ uri, name: entry.name }]);
+      if (this.usesGlobalRegistry && this.globalState) {
+        const registered = this.globalState.get<RegisteredProject[]>(globalProjectsKey, []);
+        const next = insertRegisteredProject(
+          registered,
+          { uri: entry.id, name: entry.name },
+          entry.index
+        );
+        await this.globalState.update(globalProjectsKey, next);
+      } else {
+        const index = Math.min(entry.index, vscode.workspace.workspaceFolders?.length ?? 0);
+        await this.updateFolders(index, 0, [{ uri, name: entry.name }]);
+      }
     }
     await this.setHidden(entry.id, false);
-    await this.state.update(removedProjectsKey, removed.filter((item) => item.id !== entry.id));
+    await this.metaState.update(removedProjectsKey, removed.filter((item) => item.id !== entry.id));
     return true;
+  }
+
+  ownerOf(uri: vscode.Uri | undefined): vscode.WorkspaceFolder | undefined {
+    if (!uri || uri.scheme !== 'file') {
+      return undefined;
+    }
+    const ownerUri = findOwningProjectUri(
+      uri.fsPath,
+      this.folders.map((folder) => ({ uri: folder.uri.toString(), fsPath: folder.uri.fsPath }))
+    );
+    return ownerUri ? this.find(ownerUri) : undefined;
   }
 
   async remember(editor: vscode.TextEditor | undefined): Promise<vscode.WorkspaceFolder | undefined> {
@@ -387,7 +641,7 @@ export class Projects {
       return;
     }
 
-    const folder = vscode.workspace.getWorkspaceFolder(editor.document.uri);
+    const folder = this.ownerOf(editor.document.uri);
     if (!folder) {
       return;
     }
@@ -401,7 +655,7 @@ export class Projects {
     const last = this.state.get<string>(fileKey(id));
     const tab = last && group.tabs.find(({ input }) => input instanceof vscode.TabInputText && input.uri.toString() === last);
     if (!tab || !(tab.input instanceof vscode.TabInputText) || !group.isActive ||
-      vscode.workspace.getWorkspaceFolder(tab.input.uri)?.uri.toString() !== id) return;
+      this.ownerOf(tab.input.uri)?.uri.toString() !== id) return;
     await vscode.commands.executeCommand('vscode.open', tab.input.uri, {
       viewColumn: group.viewColumn,
       preserveFocus,
@@ -411,6 +665,10 @@ export class Projects {
 
   async revealInExplorer(folder: vscode.WorkspaceFolder): Promise<void> {
     if (!this.find(folder.uri.toString())) {
+      return;
+    }
+    if (!this.isInCurrentWindow(folder.uri.toString())) {
+      await vscode.commands.executeCommand('revealFileInOS', folder.uri);
       return;
     }
     await vscode.commands.executeCommand('revealInExplorer', folder.uri);

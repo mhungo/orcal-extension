@@ -128,6 +128,10 @@ async function smokeTest() {
       target.click(); return true;
     `), `Clicked ${label ?? selector}`);
   };
+  const clickNewTerminal = async () => {
+    await click('#new-terminal');
+    await click('#new-menu .plus-menu-item', 'New Terminal');
+  };
   const activeProject = () => dom("return view.querySelector('#projects .active .name')?.textContent;");
   const width = (part) => workbench(`document.getElementById('workbench.parts.${part}').getBoundingClientRect().width`);
   const pressKey = async (key, windowsVirtualKeyCode) => {
@@ -156,6 +160,7 @@ async function smokeTest() {
     }
   };
   await eventually(async () => (await labels('#projects .name')).length === 3, 'Sidebar rendered three projects');
+  assert.equal(await dom("return view.querySelector('#isolation-mode')?.textContent?.trim();"), 'Workspace');
   const projectSwatches = () => dom(`return [...view.querySelectorAll('.project-swatch')].map((dot) =>
     view.defaultView.getComputedStyle(dot).backgroundColor);`);
   const originalSwatches = await eventually(async () => {
@@ -233,10 +238,10 @@ async function smokeTest() {
     'Selecting a project returns to its still-open file');
   assert.ok(Math.abs(await projectPaneTop() - beforeRestore) <= 1, 'Selecting an open file preserves the project selector position');
 
-  await click('#new-terminal');
+  await clickNewTerminal();
   await eventually(() => owned(front).length === 1, 'First frontend terminal opened');
   await vscode.window.showTextDocument(nested, { preview: false });
-  await click('#new-terminal');
+  await clickNewTerminal();
   await eventually(() => owned(front).length === 2, 'Second frontend terminal opened');
   const [frontOne, frontTwo] = owned(front);
   assert.notEqual(frontOne.creationOptions.env.ORCAL_TERMINAL_ID, frontTwo.creationOptions.env.ORCAL_TERMINAL_ID);
@@ -374,7 +379,7 @@ async function smokeTest() {
     'Project Files opens into the selected project group even when the group is locked');
   assert.equal(await visibleGroupCount(), 1, 'Opening a project file does not reveal the other editor groups');
   const beforeNewTerminal = [...vscode.window.tabGroups.all];
-  await click('#new-terminal');
+  await clickNewTerminal();
   const anotherTerminal = await eventually(() => owned(backend).find((terminal) => terminal !== backendTerminal),
     'The sidebar adds another terminal to the locked project');
   await assertTabs(backendTerminal, anotherTerminal);

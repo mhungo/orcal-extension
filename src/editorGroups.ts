@@ -14,7 +14,11 @@ export class ProjectEditorGroups {
   private readonly columns = new Map<string, vscode.ViewColumn>();
   private needsMaximize = false;
 
-  constructor(private readonly tabProjects: () => (tab: vscode.Tab) => string | undefined) {}
+  constructor(
+    private readonly tabProjects: () => (tab: vscode.Tab) => string | undefined,
+    private readonly findOwner: (uri: vscode.Uri) => vscode.WorkspaceFolder | undefined = (uri) =>
+      vscode.workspace.getWorkspaceFolder(uri)
+  ) {}
 
   async focus(group: vscode.TabGroup): Promise<void> {
     if (!group.isActive) {
@@ -199,7 +203,7 @@ export class ProjectEditorGroups {
     const entries = new Map<string, number>();
     for (const { input } of group.tabs) {
       if (!(input instanceof vscode.TabInputText)) continue;
-      const folder = vscode.workspace.getWorkspaceFolder(input.uri);
+      const folder = this.findOwner(input.uri);
       if (!folder) continue;
       const key = projectKey(folder.uri.toString());
       entries.set(key, (entries.get(key) ?? 0) + 1);

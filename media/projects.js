@@ -11,6 +11,7 @@ const showHidden = document.getElementById('show-hidden');
 const hiddenActive = document.getElementById('hidden-active');
 const connectRemote = document.getElementById('connect-remote');
 const connectLabel = connectRemote.querySelector('.connect-label');
+const isolationModeBtn = document.getElementById('isolation-mode');
 const dropModeBtn = document.getElementById('drop-mode');
 const newTerminalBtn = document.getElementById('new-terminal');
 const newMenu = document.getElementById('new-menu');
@@ -44,6 +45,7 @@ document.getElementById('scan').addEventListener('click', () => vscode.postMessa
 document.getElementById('open-workspace').addEventListener('click', () => vscode.postMessage({ type: 'openWorkspace' }));
 showHidden.addEventListener('click', () => vscode.postMessage({ type: 'showHidden' }));
 connectRemote.addEventListener('click', () => vscode.postMessage({ type: 'connect' }));
+isolationModeBtn?.addEventListener('click', () => vscode.postMessage({ type: 'toggleIsolationMode' }));
 dropModeBtn.addEventListener('click', () => vscode.postMessage({ type: 'configureDrop' }));
 document.getElementById('new-agent-terminal')?.addEventListener('click', () => {
   if (state.active) vscode.postMessage({ type: 'newAgentTerminal', id: state.active });
@@ -112,6 +114,25 @@ window.addEventListener('message', ({ data }) => {
     connectRemote.classList.toggle('active', connected);
     connectRemote.setAttribute('aria-pressed', String(connected));
     connectLabel.textContent = connected ? 'Remote Live' : 'Connect';
+    if (isolationModeBtn) {
+      const mode = state.isolationMode ?? 'isolatedWindow';
+      const labels = {
+        isolatedWindow: 'Isolated',
+        singleFolder: 'Single Folder',
+        detached: 'No Workspace',
+        workspace: 'Workspace'
+      };
+      const titles = {
+        isolatedWindow: 'Isolated Window mode: each project runs in its own single-folder VS Code window so AI extensions and terminals never stop when switching (click to switch)',
+        singleFolder: 'Single Folder mode: clicking a project switches this VS Code window to that single repo so Explorer & AI extensions only see 1 project (click to switch)',
+        detached: 'No-Workspace mode: all projects load in Orcal without creating Untitled (Workspace); agents run per repo folder (click to switch)',
+        workspace: 'Workspace mode: multiple projects share this workspace (click to switch)'
+      };
+      isolationModeBtn.textContent = labels[mode] ?? 'Isolated';
+      isolationModeBtn.classList.toggle('active', mode !== 'workspace');
+      isolationModeBtn.setAttribute('aria-pressed', String(mode !== 'workspace'));
+      isolationModeBtn.title = titles[mode] ?? titles.isolatedWindow;
+    }
     const dropLabels = {
       allFiles: { text: 'Drop: All→Link', title: 'All files dropped onto a focused Orcal terminal insert their link/path (click to change)' },
       imagesAndExternal: { text: 'Drop: Img→Link', title: 'Images & external files dropped onto a focused Orcal terminal insert their link/path (click to change)' },
@@ -159,7 +180,10 @@ function renderProject(project) {
   const description = project.disambiguation ? `, ${project.disambiguation}` : '';
   const branchNote = project.branch ? `, branch ${project.branch}` : '';
   const select = action('select', `Switch to ${project.name}${description}${branchNote}${project.pinned ? ', pinned' : ''}`, { type: 'switch', id: project.id });
-  select.title = project.branch ? `${project.path}\nBranch: ${project.branch}` : project.path;
+  const isolatedExternal = state.isolationMode === 'isolatedWindow' && project.inCurrentWindow === false;
+  const singleFolderExternal = state.isolationMode === 'singleFolder' && project.inCurrentWindow === false;
+  select.title = (project.branch ? `${project.path}\nBranch: ${project.branch}` : project.path) +
+    (isolatedExternal ? '\n(Opens in isolated VS Code window)' : singleFolderExternal ? '\n(Switches this window to this repo)' : '');
   const details = element('span', 'details');
   const title = element('span', 'project-title');
   const swatch = element('span', 'project-swatch');
@@ -171,6 +195,12 @@ function renderProject(project) {
     title.append(pin);
   }
   title.append(element('span', 'name', project.name));
+  if (isolatedExternal) {
+    const ext = element('span', 'isolated-badge', '↗');
+    ext.title = 'Opens in isolated VS Code window';
+    ext.setAttribute('aria-hidden', 'true');
+    title.append(ext);
+  }
   details.append(title);
   if (project.branch) {
     const branch = element('span', 'branch');

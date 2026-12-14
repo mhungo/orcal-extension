@@ -2,7 +2,7 @@
   "name": "orcal-projects",
   "displayName": "Orcal Projects",
   "description": "Switch between local VS Code projects, their files, and native terminal tabs.",
-  "version": "0.8.20",
+  "version": "0.8.26",
   "publisher": "mhungo",
   "engines": {
     "vscode": "^1.106.0"
@@ -32,6 +32,23 @@
     "configuration": {
       "title": "Orcal Projects",
       "properties": {
+        "orcal.projects.isolationMode": {
+          "type": "string",
+          "enum": [
+            "isolatedWindow",
+            "singleFolder",
+            "detached",
+            "workspace"
+          ],
+          "enumDescriptions": [
+            "Keep a shared project list in global storage and open each project in its own isolated single-folder VS Code window so VS Code Explorer, terminals, and AI extensions (Claude Code, Codex, Antigravity) see only one repo and keep running uninterrupted when switching projects.",
+            "Keep a shared project list in Orcal and switch the current VS Code window to open only the selected project folder (reloads the same window).",
+            "Load all projects in Orcal's sidebar without opening a VS Code workspace folder. Orcal terminals and CLI agents run inside each project's own repo folder.",
+            "Manage multiple projects in one VS Code multi-root workspace (legacy behavior)."
+          ],
+          "default": "isolatedWindow",
+          "description": "Controls whether Orcal opens each project in its own single-folder window so agents and terminals keep running without interruption, switches folders in the same window, stays detached from VS Code workspaces, or groups projects into a multi-root workspace."
+        },
         "orcal.remoteConnect.port": {
           "type": "number",
           "default": 0,
@@ -480,6 +497,16 @@
       {
         "command": "orcal.undoRemoveProject",
         "title": "Undo Remove Project",
+        "category": "Orcal"
+      },
+      {
+        "command": "orcal.openProjectInIsolatedWindow",
+        "title": "Open Project in Isolated Window",
+        "category": "Orcal"
+      },
+      {
+        "command": "orcal.toggleIsolationMode",
+        "title": "Switch Project Mode (Isolated / Single Folder / No Workspace / Workspace)",
         "category": "Orcal"
       },
       {

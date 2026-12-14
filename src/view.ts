@@ -49,6 +49,8 @@ export class ProjectsView implements vscode.WebviewViewProvider {
         void vscode.commands.executeCommand('orcal.showHiddenProjects');
       } else if (message.type === 'connect') {
         void vscode.commands.executeCommand('orcal.connectRemote');
+      } else if (message.type === 'toggleIsolationMode') {
+        void vscode.commands.executeCommand('orcal.toggleIsolationMode');
       } else if (message.type === 'configureDrop') {
         void vscode.commands.executeCommand('orcal.configureDropBehavior');
       } else if ('id' in message && typeof message.id === 'string') {
@@ -138,6 +140,7 @@ export class ProjectsView implements vscode.WebviewViewProvider {
       <span class="connect-dot" aria-hidden="true"></span>
       <span class="connect-label">Connect</span>
     </button>
+    <button id="isolation-mode" class="mode-pill isolation-btn" type="button" title="Switch between Isolated Window, Single Folder, No Workspace, and Multi-root Workspace">Isolated</button>
   </div>
   <input id="search" type="search" placeholder="Filter projects" aria-label="Filter projects" hidden>
   <button id="agents-only" class="mode-pill" type="button" aria-pressed="false" hidden>Only projects with agents</button>
@@ -205,7 +208,8 @@ export class ProjectsView implements vscode.WebviewViewProvider {
         changedFilesCount: gitMeta?.changedFilesCount ?? 0,
         isWorktree: Boolean(gitMeta?.isWorktree),
         sessionCount: counts.get(projectKey(id)) ?? 0,
-        agents: this.getAgents(id)
+        agents: this.getAgents(id),
+        inCurrentWindow: this.projects.isInCurrentWindow(id)
       };
     });
     const hidden = this.projects.hiddenFolders;
@@ -215,7 +219,8 @@ export class ProjectsView implements vscode.WebviewViewProvider {
       type: 'state', active, projects, sessions, history, hiddenCount: hidden.length, hiddenActive, compact: this.projects.compact,
       activeName: this.projects.find(active)?.name, activeColor: active ? this.projects.color(active) : undefined,
       remoteConnected: this.isRemoteConnected(),
-      dropBehavior: this.getDropBehavior()
+      dropBehavior: this.getDropBehavior(),
+      isolationMode: this.projects.isolationMode
     };
     const snapshot = JSON.stringify(state);
     if (snapshot !== this.lastSnapshot) {

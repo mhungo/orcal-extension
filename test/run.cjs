@@ -8,6 +8,7 @@ const { runAll: runRemoteUnitTests } = require('./remote.unit.cjs');
 const { runAll: runDropUnitTests } = require('./drop.unit.cjs');
 const { runAll: runAgentUnitTests } = require('./agent.unit.cjs');
 const { runAll: runOrcaFeatureUnitTests } = require('./orcaFeatures.unit.cjs');
+const { runAll: runProjectRegistryUnitTests } = require('./projectRegistry.unit.cjs');
 
 function runRestartTest(executable, root, folders) {
   const profile = path.join(root, 'restart');
@@ -117,6 +118,7 @@ async function main() {
   await runDropUnitTests();
   await runAgentUnitTests();
   await runOrcaFeatureUnitTests();
+  await runProjectRegistryUnitTests();
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'orcal-vscode-')));
   const userData = path.join(root, 'user-data');
   const folders = ['front end', 'dịch vụ', 'tools'];
@@ -124,6 +126,7 @@ async function main() {
   fs.mkdirSync(path.join(userData, 'User'), { recursive: true });
   fs.writeFileSync(path.join(userData, 'User', 'settings.json'), JSON.stringify({
     'chat.disableAIFeatures': true,
+    'orcal.projects.isolationMode': 'workspace',
     'telemetry.telemetryLevel': 'off',
     'workbench.startupEditor': 'none'
   }));
