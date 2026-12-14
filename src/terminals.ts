@@ -80,7 +80,7 @@ export interface TerminalOpenOptions {
   create?: boolean;
   sessionId?: string;
   reopen?: boolean;
-  agent?: { kind: AgentKind; resume?: boolean };
+  agent?: { kind: AgentKind; resume?: boolean; sessionId?: string };
   initialCommand?: string;
 }
 
@@ -705,7 +705,10 @@ export class ProjectTerminals implements vscode.Disposable {
     const initialAgent: PersistedAgentSession | undefined = options.agent
       ? {
           kind: options.agent.kind,
-          command: buildAgentLaunchCommand(options.agent.kind, Boolean(options.agent.resume)),
+          sessionId: options.agent.sessionId,
+          command: options.agent.sessionId
+            ? buildAgentResumeCommand({ kind: options.agent.kind, sessionId: options.agent.sessionId })
+            : buildAgentLaunchCommand(options.agent.kind, Boolean(options.agent.resume)),
           wasRunning: true,
           updatedAt: new Date().toISOString()
         }
@@ -750,12 +753,16 @@ export class ProjectTerminals implements vscode.Disposable {
     await this.syncTabLayout();
 
     if (options.initialCommand && options.agent) {
-      const cmd = buildAgentLaunchCommand(options.agent.kind, Boolean(options.agent.resume));
+      const cmd = options.agent.sessionId
+        ? buildAgentResumeCommand({ kind: options.agent.kind, sessionId: options.agent.sessionId }, terminal.state.shell)
+        : buildAgentLaunchCommand(options.agent.kind, Boolean(options.agent.resume));
       this.executeInTerminal(terminal, `${options.initialCommand} && ${cmd}`);
     } else if (options.initialCommand) {
       this.executeInTerminal(terminal, options.initialCommand);
     } else if (options.agent) {
-      const cmd = buildAgentLaunchCommand(options.agent.kind, Boolean(options.agent.resume));
+      const cmd = options.agent.sessionId
+        ? buildAgentResumeCommand({ kind: options.agent.kind, sessionId: options.agent.sessionId }, terminal.state.shell)
+        : buildAgentLaunchCommand(options.agent.kind, Boolean(options.agent.resume));
       this.executeInTerminal(terminal, cmd);
     } else if (options.reopen && saved?.agent?.wasRunning && this.readAutoResumeMode() === 'auto') {
       const resumeCmd = buildAgentResumeCommand(saved.agent, terminal.state.shell);

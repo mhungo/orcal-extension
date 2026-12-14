@@ -18,6 +18,13 @@ export interface ConversationInfo {
   busy?: boolean;
 }
 
+export interface ProjectHistoryItem {
+  kind: 'agy' | 'claude' | 'omp';
+  sessionId: string;
+  title: string;
+  updatedAt: number;
+}
+
 const sessionIdPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/;
 const TAIL_BYTES = 512 * 1024;
 
@@ -188,5 +195,186 @@ export class ConversationReader {
       execFile('sqlite3', ['-readonly', '-json', database, query], { encoding: 'utf8', timeout: 3000 },
         (error, stdout) => resolve(error ? new Map() : parseAgySummaries(stdout)));
     });
+  }
+}
+
+/** Đọc danh sách lịch sử hội thoại trên máy (agy, claude, omp) theo thư mục dự án, có cache ngắn. */
+export class ProjectHistoryReader {
+  private readonly cache = new Map<string, { at: number; items: ProjectHistoryItem[] }>();
+  private readonly inflight = new Map<string, Promise<ProjectHistoryItem[]>>();
+  private readonly ttlMs = 5000;
+
+  constructor(private readonly home = os.homedir()) {}
+
+  cached(projectPath: string): ProjectHistoryItem[] {
+    return this.cache.get(projectPath)?.items ?? [];
+  }
+
+  async list(projectPath: string, projectUri?: string): Promise<ProjectHistoryItem[]> {
+    const now = Date.now();
+    const hit = this.cache.get(projectPath);
+    if (hit && now - hit.at < this.ttlMs) return hit.items;
+    const pending = this.inflight.get(projectPath);
+    if (pending) return pending;
+
+    const job = this.collect(projectPath, projectUri).then((items) => {
+      this.cache.set(projectPath, { at: Date.now(), items });
+      this.inflight.delete(projectPath);
+      return items;
+    }).catch(() => {
+      this.inflight.delete(projectPath);
+      return hit?.items ?? [];
+    });
+    this.inflight.set(projectPath, job);
+    return job;
+  }
+
+  private async collect(projectPath: string, projectUri?: string): Promise<ProjectHistoryItem[]> {
+    const [agy, claude, omp] = await Promise.all([
+      this.listAgy(projectPath, projectUri),
+      this.listClaude(projectPath),
+      this.listOmp(projectPath),
+    ]);
+    return [...agy, ...claude, ...omp]
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, 25);
+  }
+
+  private async listAgy(projectPath: string, projectUri?: string): Promise<ProjectHistoryItem[]> {
+    const database = path.join(this.home, '.gemini', 'antigravity-cli', 'conversation_summaries.db');
+    if (!await fs.stat(database).then(() => true, () => false)) return [];
+    const base = path.basename(projectPath).replace(/'/g, "''");
+    const query = 'select conversation_id as id, title, preview, last_modified_time as time, workspace_uris as workspaces '
+      + "from conversation_summaries where (parent_conversation_id = '' or parent_conversation_id is null) "
+      + `and workspace_uris like '%${base}%' order by last_modified_time desc limit 40`;
+    const rows = await new Promise<any[]>((resolve) => {
+      execFile('sqlite3', ['-readonly', '-json', database, query], { encoding: 'utf8', timeout: 3000 },
+        (error, stdout) => {
+          if (error || !stdout) return resolve([]);
+          try {
+            const parsed = JSON.parse(stdout);
+            resolve(Array.isArray(parsed) ? parsed : []);
+          } catch {
+            resolve([]);
+          }
+        });
+    });
+    const normPath = projectPath.replace(/\/+$/, '');
+    const items: ProjectHistoryItem[] = [];
+    for (const row of rows) {
+      if (typeof row?.id !== 'string' || !sessionIdPattern.test(row.id)) continue;
+      const ws = String(row.workspaces ?? '');
+      if (!ws.includes(normPath) && (!projectUri || !ws.includes(projectUri))) continue;
+      const title = oneLine(row.title, 80) ?? oneLine(row.preview, 80);
+      const updatedAt = Date.parse(String(row.time ?? '').replace(' ', 'T'));
+      if (!title || Number.isNaN(updatedAt)) continue;
+      items.push({ kind: 'agy', sessionId: row.id, title, updatedAt });
+      if (items.length >= 15) break;
+    }
+    return items;
+  }
+
+  private async listClaude(projectPath: string): Promise<ProjectHistoryItem[]> {
+    const encoded = projectPath.replace(/[^a-zA-Z0-9-]/g, '-');
+    const dir = path.join(this.home, '.claude', 'projects', encoded);
+    const names = (await fs.readdir(dir).catch(() => [] as string[]))
+      .filter((name) => name.endsWith('.jsonl'));
+    if (!names.length) return [];
+
+    const stats = (await Promise.all(names.map(async (name) => {
+      const file = path.join(dir, name);
+      const st = await fs.stat(file).catch(() => undefined);
+      const sessionId = name.slice(0, -6);
+      return st && sessionIdPattern.test(sessionId) ? { file, sessionId, mtimeMs: st.mtimeMs } : undefined;
+    }))).filter((x): x is { file: string; sessionId: string; mtimeMs: number } => Boolean(x))
+      .sort((a, b) => b.mtimeMs - a.mtimeMs)
+      .slice(0, 15);
+
+    const items = await Promise.all(stats.map(async ({ file, sessionId, mtimeMs }) => {
+      const handle = await fs.open(file, 'r').catch(() => undefined);
+      if (!handle) return undefined;
+      try {
+        const st = await handle.stat();
+        const tailLen = Math.min(st.size, TAIL_BYTES);
+        const tailBuf = Buffer.alloc(tailLen);
+        await handle.read(tailBuf, 0, tailLen, st.size - tailLen);
+        const tail = parseClaudeTail(tailBuf.toString('utf8'));
+        let title = tail.title;
+        if (!title) {
+          const headLen = Math.min(st.size, 16384);
+          const headBuf = Buffer.alloc(headLen);
+          await handle.read(headBuf, 0, headLen, 0);
+          for (const line of headBuf.toString('utf8').split('\n')) {
+            try {
+              const entry = JSON.parse(line);
+              if (entry?.type === 'user' && !entry?.isMeta && typeof entry?.message?.content === 'string') {
+                title = oneLine(entry.message.content, 80);
+                if (title) break;
+              }
+            } catch { /* ignore */ }
+          }
+        }
+        if (!title) return undefined;
+        return { kind: 'claude' as const, sessionId, title, updatedAt: mtimeMs };
+      } finally {
+        await handle.close();
+      }
+    }));
+    return items.filter((x): x is Exclude<typeof x, undefined> => Boolean(x));
+  }
+
+  private async listOmp(projectPath: string): Promise<ProjectHistoryItem[]> {
+    const root = path.join(this.home, '.omp', 'agent', 'sessions');
+    const dirs = await fs.readdir(root).catch(() => [] as string[]);
+    const base = path.basename(projectPath);
+    const matchedDirs = dirs.filter((d) => d.endsWith(`-${base}`) || d.includes(base));
+    if (!matchedDirs.length) return [];
+
+    const candidates: { file: string; sessionId: string; mtimeMs: number }[] = [];
+    for (const d of matchedDirs) {
+      const fullDir = path.join(root, d);
+      const files = await fs.readdir(fullDir).catch(() => [] as string[]);
+      for (const name of files) {
+        const m = /_([0-9a-f]{8}-[0-9a-f-]{27})\.jsonl$/i.exec(name);
+        if (!m) continue;
+        const file = path.join(fullDir, name);
+        const st = await fs.stat(file).catch(() => undefined);
+        if (st && st.size > 0) candidates.push({ file, sessionId: m[1], mtimeMs: st.mtimeMs });
+      }
+    }
+    const top = candidates.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, 15);
+    const normPath = projectPath.replace(/\/+$/, '');
+    const items = await Promise.all(top.map(async ({ file, sessionId, mtimeMs }) => {
+      const handle = await fs.open(file, 'r').catch(() => undefined);
+      if (!handle) return undefined;
+      try {
+        const st = await handle.stat();
+        const headLen = Math.min(st.size, 4096);
+        const tailLen = Math.min(st.size, TAIL_BYTES);
+        const headBuf = Buffer.alloc(headLen);
+        const tailBuf = Buffer.alloc(tailLen);
+        await handle.read(headBuf, 0, headLen, 0);
+        await handle.read(tailBuf, 0, tailLen, st.size - tailLen);
+        const head = headBuf.toString('utf8');
+        let cwdMatch = false;
+        for (const line of head.split('\n')) {
+          try {
+            const entry = JSON.parse(line);
+            if (entry?.type === 'session' && typeof entry.cwd === 'string') {
+              cwdMatch = entry.cwd.replace(/\/+$/, '') === normPath;
+              break;
+            }
+          } catch { /* ignore */ }
+        }
+        if (!cwdMatch) return undefined;
+        const info = parseOmpSession(head, tailBuf.toString('utf8'));
+        const title = info.title ?? info.preview;
+        if (!title) return undefined;
+        return { kind: 'omp' as const, sessionId, title, updatedAt: mtimeMs };
+      } finally {
+        await handle.close();
+      }
+    }));
+    return items.filter((x): x is Exclude<typeof x, undefined> => Boolean(x));
   }
 }

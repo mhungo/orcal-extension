@@ -14,7 +14,7 @@ import {
 import { drainEvents, hooksInstalled, installHooks, removeHooks } from './sessionHooks';
 import { createQuotaStatus } from './quotaStatus';
 import { buildAgentRows, tabTitle, type AgentRow } from './agentBoard';
-import { ConversationReader, type ConversationInfo } from './agentTitles';
+import { ConversationReader, ProjectHistoryReader, type ConversationInfo } from './agentTitles';
 import {
   createGitWorktree,
   getGitTopLevel,
@@ -529,6 +529,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.workspace.getConfiguration('orcal.terminal').get<boolean>('preventEditorSplit', true) !== false;
 
   const conversationReader = new ConversationReader();
+  const historyReader = new ProjectHistoryReader();
   let conversations = new Map<string, ConversationInfo>();
   let agentRows = new Map<string, AgentRow[]>();
   const view = new ProjectsView(
@@ -539,7 +540,15 @@ export function activate(context: vscode.ExtensionContext): void {
     () => remoteConnect.isRunning(),
     readDropBehavior,
     (id) => projectGitMeta.get(id),
-    (id) => agentRows.get(id) ?? []
+    (id) => agentRows.get(id) ?? [],
+    (id) => {
+      const folder = projects.find(id);
+      return folder ? historyReader.cached(folder.uri.fsPath) : [];
+    },
+    async (id) => {
+      const folder = projects.find(id);
+      if (folder) await historyReader.list(folder.uri.fsPath, folder.uri.toString());
+    }
   );
   const files = new ProjectFiles(context.workspaceState, (root, uri, preview) => openProjectFile(root, uri, preview));
   const projectStatus = vscode.window.createStatusBarItem('orcal.activeProject', vscode.StatusBarAlignment.Left, 25);
@@ -1589,6 +1598,22 @@ export function activate(context: vscode.ExtensionContext): void {
         : await pickAgentChoice(`New AI Agent Terminal · ${folder.name}`);
       if (!agent) return;
       await layout(() => select(folder, { terminal: { create: true, agent } }));
+      scheduleAgentProbe();
+    })),
+    vscode.commands.registerCommand('orcal.resumeAgentHistory', (id?: string, kindArg?: AgentKind, sessionId?: string) => run(async () => {
+      const folder = typeof id === 'string' ? projects.find(id) : projects.find(projects.activeId);
+      if (!folder || !sessionId) return;
+      const validKind = kindArg === 'agy' || kindArg === 'claude' || kindArg === 'codex' || kindArg === 'omp' ? kindArg : undefined;
+      if (!validKind) return;
+      // Nếu session này đang chạy trong 1 terminal của project, focus ngay vào terminal đó
+      const liveSource = terminals.agentSources().find(
+        (src) => src.projectId === folder.uri.toString() && src.kind === validKind && src.sessionId === sessionId && src.running
+      );
+      if (liveSource) {
+        await layout(() => select(folder, { terminal: { sessionId: liveSource.terminalId } }));
+        return;
+      }
+      await layout(() => select(folder, { terminal: { create: true, agent: { kind: validKind, resume: true, sessionId } } }));
       scheduleAgentProbe();
     })),
     vscode.commands.registerCommand('orcal.createWorktree', (id?: string) => run(async () => {
