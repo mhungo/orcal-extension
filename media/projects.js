@@ -104,12 +104,25 @@ window.addEventListener('message', ({ data }) => {
 });
 vscode.postMessage({ type: 'ready' });
 
+const agentsOnly = document.getElementById('agents-only');
+agentsOnly.addEventListener('click', () => {
+  vscode.setState({ ...vscode.getState(), agentsOnly: !vscode.getState()?.agentsOnly });
+  renderProjects();
+});
+
 function renderProjects() {
   const query = search.value.trim().toLocaleLowerCase();
-  const visible = state.projects.filter(({ name, path, branch }) =>
-    name.toLocaleLowerCase().includes(query) ||
-    path.toLocaleLowerCase().includes(query) ||
-    (branch ?? '').toLocaleLowerCase().includes(query)
+  const withAgents = state.projects.filter(({ agents }) => agents?.length).length;
+  const filtering = Boolean(vscode.getState()?.agentsOnly) && withAgents > 0;
+  agentsOnly.hidden = withAgents === 0;
+  agentsOnly.textContent = `Only projects with agents (${withAgents})`;
+  agentsOnly.classList.toggle('active', filtering);
+  agentsOnly.setAttribute('aria-pressed', String(filtering));
+  const visible = state.projects.filter(({ name, path, branch, agents }) =>
+    (!filtering || agents?.length) && (
+      name.toLocaleLowerCase().includes(query) ||
+      path.toLocaleLowerCase().includes(query) ||
+      (branch ?? '').toLocaleLowerCase().includes(query))
   );
   replaceContent(list, visible.map(renderProject));
   search.hidden = state.projects.length === 0;
@@ -157,8 +170,33 @@ function renderProject(project) {
   const more = action('icon more', `Actions for ${project.name}`, { type: 'actions', id: project.id }, '…');
   more.setAttribute('aria-haspopup', 'dialog');
   row.append(select, terminal, more);
+  if (project.agents?.length) row.append(renderAgents(project));
   markSelected(row);
   return row;
+}
+
+const agentStatusText = { waiting: 'waiting for you', working: 'working', done: 'finished', saved: 'saved, not running' };
+const agentStatusGlyph = { waiting: '?', working: '●', done: '✓', saved: '○' };
+
+function renderAgents(project) {
+  const list = element('ul', 'agents');
+  list.setAttribute('aria-label', `Agents in ${project.name}`);
+  for (const agent of project.agents) {
+    const button = action('agent-row', `${agent.agent}, ${agentStatusText[agent.status]}: ${agent.title}`, {
+      type: 'terminal', id: project.id, sessionId: agent.terminalId
+    });
+    const head = element('span', 'agent-head');
+    const status = element('span', `agent-status status-${agent.status}`, agentStatusGlyph[agent.status]);
+    status.setAttribute('aria-hidden', 'true');
+    head.append(status, element('span', `agent-badge agent-${agent.agent}`, agent.agent), element('span', 'agent-title', agent.title));
+    if (agent.age) head.append(element('span', 'agent-age', agent.age));
+    button.append(head);
+    if (agent.preview) button.append(element('span', 'agent-preview', agent.preview));
+    const item = element('li');
+    item.append(button);
+    list.append(item);
+  }
+  return list;
 }
 
 function markSelected(row) {

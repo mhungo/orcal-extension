@@ -181,6 +181,35 @@ export class ProjectFiles implements
     await vscode.env.clipboard.writeText(posix.relative(location.root.path, location.uri.path));
   }
 
+  /** The entry, or the folder that holds it when the entry is a file. */
+  folderOf(entry: FileEntry): vscode.Uri {
+    const { uri } = this.requireLocation(entry);
+    return entry.directory ? uri : parentUri(uri);
+  }
+
+  async copyPath(entry: FileEntry): Promise<void> {
+    await vscode.env.clipboard.writeText(this.requireLocation(entry).uri.fsPath);
+  }
+
+  async revealInFileManager(entry: FileEntry): Promise<void> {
+    await vscode.commands.executeCommand('revealFileInOS', this.requireLocation(entry).uri);
+  }
+
+  async delete(entry: FileEntry): Promise<void> {
+    const { root, uri } = this.requireLocation(entry);
+    if (!entry || uri.path === root.path) return;
+    if (vscode.workspace.workspaceFolders?.some((folder) =>
+      folder.uri.path === uri.path || folder.uri.path.startsWith(`${uri.path}/`))) {
+      throw new Error('Remove the nested workspace folder before deleting this directory.');
+    }
+    const confirm = 'Move to Trash';
+    const choice = await vscode.window.showWarningMessage(
+      `Move "${posix.basename(uri.path)}" to the Trash?`, { modal: true }, confirm);
+    if (choice !== confirm || !this.isCurrent(root)) return;
+    await vscode.workspace.fs.delete(uri, { recursive: true, useTrash: true });
+    if (this.isCurrent(root)) this.refresh();
+  }
+
   async searchContents(entry?: FileEntry): Promise<void> {
     const { uri } = this.requireLocation(entry);
     const folder = entry && !entry.directory ? parentUri(uri) : uri;

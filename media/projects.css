@@ -280,6 +280,7 @@ button:focus-visible, input:focus-visible {
 }
 .agent-badge.agent-claude { color: var(--vscode-orcal-projectCopper, var(--vscode-terminal-ansiYellow)); }
 .agent-badge.agent-codex { color: var(--vscode-orcal-projectMint, var(--vscode-terminal-ansiGreen)); }
+.agent-badge.agent-omp { color: var(--vscode-terminal-ansiCyan); }
 .agent-badge.agent-agy { color: var(--vscode-orcal-projectViolet, var(--vscode-terminal-ansiMagenta)); }
 .agent-badge:not(.running) { opacity: 0.75; }
 .agent-state-pill {
@@ -342,3 +343,28 @@ button:focus-visible, input:focus-visible {
   color: var(--vscode-foreground);
   background: color-mix(in srgb, var(--vscode-focusBorder) 20%, transparent);
 }
+
+.agents { grid-column: 1 / -1; list-style: none; margin: 0; padding: 0 0 3px 12px; min-width: 0; }
+.agent-row { display: block; width: 100%; min-width: 0; padding: 2px 4px; border: 0; text-align: left; background: transparent; color: inherit; border-radius: 3px; }
+.agent-row:hover { background: var(--vscode-toolbar-hoverBackground); }
+.agent-head { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.agent-title, .agent-preview { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.agent-title { flex: 1; min-width: 0; }
+.agent-preview { display: block; padding-left: 17px; font-size: 0.85em; color: var(--vscode-descriptionForeground); }
+.agent-age { flex: none; font-size: 0.8em; color: var(--vscode-descriptionForeground); }
+.agent-status { flex: none; width: 1em; text-align: center; font-weight: 600; }
+.status-working { color: var(--vscode-terminal-ansiBlue); }
+.status-waiting { color: var(--vscode-editorWarning-foreground); }
+.status-done { color: var(--vscode-terminal-ansiGreen); }
+.status-saved { color: var(--vscode-descriptionForeground); }
+#agents-only { margin: 0 0 6px; }
+#agents-only[hidden] { display: none; }
+
+/* The header and the terminals stay put; only the project list scrolls. */
+html, body { height: 100%; }
+body { display: flex; flex-direction: column; overflow: hidden; }
+body > * { flex: none; }
+#projects { flex: 1 1 0; min-height: 90px; overflow-y: auto; }
+#project-detail { max-height: 45%; overflow-y: auto; }
+#project-detail .section-header { position: sticky; top: 0; z-index: 1; background: var(--vscode-sideBar-background); }
+#empty, #no-results { overflow-y: auto; }

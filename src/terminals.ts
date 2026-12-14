@@ -1,3 +1,4 @@
+import type { AgentSource } from './agentBoard';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -10,6 +11,7 @@ import {
   buildAgentResumeCommand,
   detectAgentFromCommand,
   findDescendantAgentInProcesses,
+  listSystemProcesses,
   getAgentDefaultTitleSuffix,
   type AgentKind,
   type AutoResumeMode,
@@ -17,6 +19,7 @@ import {
   type ProcessEntry
 } from './agentSessions';
 import type { HookSession } from './sessionHooks';
+import { readOmpSessionId } from './ompSession';
 
 const projectTag = 'ORCAL_PROJECT_ID';
 const sessionTag = 'ORCAL_TERMINAL_ID';
@@ -31,6 +34,8 @@ interface TerminalRecord {
   name: string;
   color?: string;
   originalName?: string;
+  /** Last tab title taken from the conversation; a different name was chosen by the user. */
+  autoTitle?: string;
   pid?: number;
   titlePinned?: boolean;
   viewColumn?: number;
@@ -804,6 +809,53 @@ export class ProjectTerminals implements vscode.Disposable {
     return result;
   }
 
+  agentSources(): AgentSource[] {
+    return this.live().flatMap(({ record, terminal }) => {
+      const projectId = this.resolveProjectId(record.project);
+      if (!record.agent || !projectId) return [];
+      return [{
+        terminalId: record.id,
+        projectId,
+        terminal: terminal.name || record.name,
+        kind: record.agent.kind,
+        sessionId: record.agent.sessionId,
+        running: Boolean(record.agent.wasRunning),
+        activity: this.activityStates.get(record.id)?.state
+      }];
+    });
+  }
+
+  /**
+   * Names the terminal tab after its conversation. VS Code can only rename the active terminal,
+   * so other tabs get their title when the user switches to them.
+   */
+  async applyAgentTitle(titleFor: (kind: string, sessionId: string) => string | undefined): Promise<void> {
+    const terminal = vscode.window.activeTerminal;
+    const input = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
+    if (!terminal || !(input instanceof vscode.TabInputTerminal) ||
+      vscode.window.tabGroups.activeTabGroup.activeTab?.label !== terminal.name) return;
+    const entry = this.live().find((candidate) => candidate.terminal === terminal);
+    const agent = entry?.record.agent;
+    if (!entry || !agent?.wasRunning || !agent.sessionId) return;
+    const { record } = entry;
+    const projectId = this.resolveProjectId(record.project);
+    const folder = vscode.workspace.workspaceFolders?.find(({ uri }) => uri.toString() === projectId);
+    const automatic = record.autoTitle === record.name ||
+      (!record.originalName && Boolean(folder) && record.name.startsWith(`${folder!.name} · `));
+    if (!automatic || terminal.name !== record.name) return;
+    const title = titleFor(agent.kind, agent.sessionId);
+    if (!title) return;
+    const taken = new Set([...this.records.filter(({ id }) => id !== record.id)
+      .flatMap(({ name, originalName }) => [name, originalName]),
+      ...vscode.window.terminals.filter((other) => other !== terminal).map(({ name }) => name)]);
+    let name = title;
+    for (let number = 2; taken.has(name); number++) name = `${title} ${number}`;
+    if (name === record.name || !await this.setTitle(terminal, name)) return;
+    // Saved first: markTitlePinned builds the new record from the stored one.
+    await this.saveRecords([{ ...(this.records.find(({ id }) => id === record.id) ?? record), autoTitle: name }]);
+    await this.markTitlePinned(terminal, { ...record, autoTitle: name }, name);
+  }
+
   private readAutoResumeMode(): AutoResumeMode {
     const raw = vscode.workspace.getConfiguration('orcal.terminal').get<string>('autoResumeAgents', 'auto');
     if (raw === 'prompt' || raw === 'off') return raw;
@@ -924,7 +976,9 @@ export class ProjectTerminals implements vscode.Disposable {
       if (detected) {
         const prev = record.agent;
         const hooked = prev?.kind === detected.kind && prev.hooked;
-        const nextSessionId = (hooked ? prev.sessionId : detected.sessionId) ??
+        // Read on every pass: /new and /resume switch conversations inside one omp process.
+        const openId = detected.kind === 'omp' ? await readOmpSessionId(pid, processes) : undefined;
+        const nextSessionId = openId ?? (hooked ? prev.sessionId : detected.sessionId) ??
           (prev?.kind === detected.kind ? prev.sessionId : undefined);
         if (!prev?.wasRunning || prev.kind !== detected.kind || prev.sessionId !== nextSessionId || record.pid !== pid) {
           const updated: TerminalRecord = {
@@ -998,7 +1052,10 @@ export class ProjectTerminals implements vscode.Disposable {
     return true;
   }
 
-  async resumePendingAgents(mode: AutoResumeMode = this.readAutoResumeMode()): Promise<number> {
+  async resumePendingAgents(
+    mode: AutoResumeMode = this.readAutoResumeMode(),
+    readProcesses: () => Promise<ProcessEntry[]> = listSystemProcesses
+  ): Promise<number> {
     if (!this.pendingAgentResumes.size) return 0;
     const pendingIds = new Set(this.pendingAgentResumes);
     this.pendingAgentResumes.clear();
@@ -1020,12 +1077,19 @@ export class ProjectTerminals implements vscode.Disposable {
       }
     }
 
+    // Reload Window keeps the shells and their agents alive. Typing the resume command there
+    // would send it to the running agent as a message.
+    const processes = await readProcesses();
+    let resumed = 0;
     for (const { record, terminal } of targets) {
       if (!vscode.window.terminals.includes(terminal) || !record.agent) continue;
+      const pid = await this.processId(terminal);
+      if (pid && findDescendantAgentInProcesses(pid, processes)) continue;
+      resumed++;
       const cmd = this.buildScopedResumeCommand(record, terminal, record.agent);
       this.executeInTerminal(terminal, cmd);
     }
-    return targets.length;
+    return resumed;
   }
 
   private buildScopedResumeCommand(
@@ -1329,6 +1393,7 @@ export class ProjectTerminals implements vscode.Disposable {
         previous.originalName !== record.originalName ||
         previous.color !== record.color ||
         previous.titlePinned !== record.titlePinned ||
+        previous.autoTitle !== record.autoTitle ||
         previous.viewColumn !== record.viewColumn ||
         previous.slot !== record.slot ||
         prevAgentJson !== nextAgentJson

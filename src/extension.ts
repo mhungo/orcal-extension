@@ -2,6 +2,7 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { Projects, projectColorToken } from './projects';
 import { ProjectsView } from './view';
+import { followTerminalBottom } from './terminalScroll';
 import { ProjectTerminals, projectKey, type TerminalOpenOptions } from './terminals';
 import { getAgentDisplayName, listSystemProcesses, type AgentKind } from './agentSessions';
 import { captureTmuxPane, readLiveAgentTranscript } from './agentTranscript';
@@ -11,6 +12,9 @@ import {
   type AgentAlertMode
 } from './agentState';
 import { drainEvents, hooksInstalled, installHooks, removeHooks } from './sessionHooks';
+import { createQuotaStatus } from './quotaStatus';
+import { buildAgentRows, tabTitle, type AgentRow } from './agentBoard';
+import { ConversationReader, type ConversationInfo } from './agentTitles';
 import {
   createGitWorktree,
   getGitTopLevel,
@@ -524,6 +528,9 @@ export function activate(context: vscode.ExtensionContext): void {
   const readPreventEditorSplit = (): boolean =>
     vscode.workspace.getConfiguration('orcal.terminal').get<boolean>('preventEditorSplit', true) !== false;
 
+  const conversationReader = new ConversationReader();
+  let conversations = new Map<string, ConversationInfo>();
+  let agentRows = new Map<string, AgentRow[]>();
   const view = new ProjectsView(
     context.extensionUri,
     projects,
@@ -531,7 +538,8 @@ export function activate(context: vscode.ExtensionContext): void {
     branches,
     () => remoteConnect.isRunning(),
     readDropBehavior,
-    (id) => projectGitMeta.get(id)
+    (id) => projectGitMeta.get(id),
+    (id) => agentRows.get(id) ?? []
   );
   const files = new ProjectFiles(context.workspaceState, (root, uri, preview) => openProjectFile(root, uri, preview));
   const projectStatus = vscode.window.createStatusBarItem('orcal.activeProject', vscode.StatusBarAlignment.Left, 25);
@@ -641,10 +649,38 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   };
 
+  let updatingAgentBoard = false;
+  const updateAgentBoard = async () => {
+    if (updatingAgentBoard) return;
+    updatingAgentBoard = true;
+    try {
+      const sources = terminals.agentSources();
+      conversations = await conversationReader.read(sources.flatMap(({ kind, sessionId }) =>
+        sessionId ? [{ kind, sessionId }] : []));
+      const next = buildAgentRows(sources, conversations, Date.now());
+      if (JSON.stringify([...next]) !== JSON.stringify([...agentRows])) {
+        agentRows = next;
+        view.refresh();
+      }
+      if (!changingLayout &&
+        vscode.workspace.getConfiguration('orcal.terminal').get<boolean>('agentTabTitles', true) !== false) {
+        await terminals.applyAgentTitle((kind, sessionId) => {
+          const title = conversations.get(sessionId)?.title;
+          return title ? tabTitle(kind, title) : undefined;
+        });
+      }
+    } catch (error) {
+      console.warn('Orcal: could not update the agent list.', error);
+    } finally {
+      updatingAgentBoard = false;
+    }
+  };
+
   const agentPollInterval = setInterval(() => {
     void pollAgentProcesses();
     evaluateAgentStates();
     void syncAgentFallbackOutputs();
+    void updateAgentBoard();
   }, 2000);
   agentPollInterval.unref?.();
 
@@ -945,6 +981,20 @@ export function activate(context: vscode.ExtensionContext): void {
         resume: true
       },
       {
+        label: '$(hubot) Oh My Pi',
+        description: 'omp',
+        detail: 'Start a new interactive omp session in this project',
+        agentKind: 'omp',
+        resume: false
+      },
+      {
+        label: '$(history) Oh My Pi — Resume Last Session',
+        description: 'omp --continue',
+        detail: 'Continue the most recent omp session in this project directory',
+        agentKind: 'omp',
+        resume: true
+      },
+      {
         label: '$(hubot) Codex',
         description: 'codex',
         detail: 'Start a new interactive OpenAI Codex session in this project',
@@ -1166,6 +1216,7 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   if (context.extensionMode === vscode.ExtensionMode.Production) {
+    context.subscriptions.push(createQuotaStatus());
     void run(async () => {
       if (await hooksInstalled()) {
         await installHooks();
@@ -1178,6 +1229,8 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     });
   }
+
+  context.subscriptions.push(followTerminalBottom());
 
   context.subscriptions.push(
     files,
@@ -1230,6 +1283,18 @@ export function activate(context: vscode.ExtensionContext): void {
     fileCommand('orcal.newProjectFile', (entry) => files.create(entry, false)),
     fileCommand('orcal.newProjectFolder', (entry) => files.create(entry, true)),
     fileCommand('orcal.renameProjectFile', async (entry) => { if (entry) await files.rename(entry); }),
+    fileCommand('orcal.copyProjectPath', async (entry) => { if (entry) await files.copyPath(entry); }),
+    fileCommand('orcal.revealProjectFileInOS', async (entry) => { if (entry) await files.revealInFileManager(entry); }),
+    fileCommand('orcal.deleteProjectFile', async (entry) => { if (entry) await files.delete(entry); }),
+    fileCommand('orcal.openProjectFolderInTerminal', async (entry) => {
+      if (!entry) return;
+      const directory = files.folderOf(entry).fsPath;
+      const folder = projects.find(entry.root.toString());
+      if (!folder) return;
+      // An Orcal terminal, so that agents started there show up in the sidebar.
+      const initialCommand = `cd ${quotePathForShell(directory, vscode.env.shell)}`;
+      await layout(() => select(folder, { terminal: { create: true, initialCommand } }));
+    }),
     vscode.commands.registerCommand('orcal.addProject', () => run(() => projects.add())),
     vscode.commands.registerCommand('orcal.enableSessionHooks', () => run(async () => {
       const installed = await installHooks();
@@ -1518,7 +1583,7 @@ export function activate(context: vscode.ExtensionContext): void {
         ? projects.find(id)
         : (projects.find(projects.activeId) ?? await projects.pick('Choose a project for the AI Agent terminal'));
       if (!folder) return;
-      const validKind = kindArg === 'agy' || kindArg === 'claude' || kindArg === 'codex' ? kindArg : undefined;
+      const validKind = kindArg === 'agy' || kindArg === 'claude' || kindArg === 'codex' || kindArg === 'omp' ? kindArg : undefined;
       const agent = validKind
         ? { kind: validKind, resume: Boolean(resumeArg) }
         : await pickAgentChoice(`New AI Agent Terminal · ${folder.name}`);
@@ -1553,6 +1618,7 @@ export function activate(context: vscode.ExtensionContext): void {
         { label: '$(terminal) Open Terminal Only', description: 'Run setup script if configured', agentKind: undefined as AgentKind | undefined },
         { label: '$(hubot) Launch Claude Code in Worktree', description: 'claude', agentKind: 'claude' as AgentKind },
         { label: '$(hubot) Launch Codex in Worktree', description: 'codex', agentKind: 'codex' as AgentKind },
+        { label: '$(hubot) Launch Oh My Pi (omp) in Worktree', description: 'omp', agentKind: 'omp' as AgentKind },
         { label: '$(hubot) Launch Antigravity (agy) in Worktree', description: 'agy', agentKind: 'agy' as AgentKind },
       ], { title: `Worktree “${branchName}” — Launch Option` });
       if (!launchChoice) return;
