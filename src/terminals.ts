@@ -752,29 +752,41 @@ export class ProjectTerminals implements vscode.Disposable {
     await this.refreshTitle(terminal);
     await this.syncTabLayout();
 
+    const projectDir = folder.uri.fsPath;
     if (options.initialCommand && options.agent) {
       const cmd = options.agent.sessionId
         ? buildAgentResumeCommand({ kind: options.agent.kind, sessionId: options.agent.sessionId }, terminal.state.shell)
         : buildAgentLaunchCommand(options.agent.kind, Boolean(options.agent.resume));
-      this.executeInTerminal(terminal, `${options.initialCommand} && ${cmd}`);
+      await this.executeInTerminal(terminal, `${options.initialCommand} && ${cmd}`, projectDir);
     } else if (options.initialCommand) {
-      this.executeInTerminal(terminal, options.initialCommand);
+      await this.executeInTerminal(terminal, options.initialCommand, projectDir);
     } else if (options.agent) {
       const cmd = options.agent.sessionId
         ? buildAgentResumeCommand({ kind: options.agent.kind, sessionId: options.agent.sessionId }, terminal.state.shell)
         : buildAgentLaunchCommand(options.agent.kind, Boolean(options.agent.resume));
-      this.executeInTerminal(terminal, cmd);
+      await this.executeInTerminal(terminal, cmd, projectDir);
     } else if (options.reopen && saved?.agent?.wasRunning && this.readAutoResumeMode() === 'auto') {
       const resumeCmd = buildAgentResumeCommand(saved.agent, terminal.state.shell);
-      this.executeInTerminal(terminal, resumeCmd);
+      await this.executeInTerminal(terminal, resumeCmd, projectDir);
     }
   }
 
-  private executeInTerminal(terminal: vscode.Terminal, command: string): void {
+  private async executeInTerminal(terminal: vscode.Terminal, command: string, expectedCwd?: string): Promise<void> {
+    if (!terminal.shellIntegration && vscode.workspace.getConfiguration('terminal.integrated').get('shellIntegration.enabled')) {
+      await this.waitFor(terminal, () => !!terminal.shellIntegration, 'wait shell integration', false, 1500).catch(() => false);
+    }
+    const actualCwd = terminal.shellIntegration?.cwd?.fsPath;
+    let finalCommand = command;
+    if (expectedCwd && (!actualCwd || actualCwd !== expectedCwd)) {
+      const quoted = `'${expectedCwd.replaceAll("'", "'\\''")}'`;
+      finalCommand = `cd ${quoted} && ${command}`;
+    }
     if (terminal.shellIntegration) {
-      terminal.shellIntegration.executeCommand(command);
+      terminal.shellIntegration.executeCommand(finalCommand);
     } else {
-      terminal.sendText(command, true);
+      // Đợi thêm ngắn để bash/conda khởi tạo xong prompt trước khi gửi text
+      await delay(500);
+      terminal.sendText(finalCommand, true);
     }
   }
 
@@ -1162,7 +1174,7 @@ export class ProjectTerminals implements vscode.Disposable {
     const session = sessionId
       ? sessions.find(({ record }) => record.id === sessionId)
       : activeSession ?? sessions.find(({ record }) => record.id === preferred) ?? sessions.at(-1);
-    if (!session || !this.hasUniqueTitle(session.terminal)) {
+    if (!session) {
       return false;
     }
     this.rememberFocus(session.terminal);
