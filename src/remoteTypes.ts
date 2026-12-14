@@ -49,7 +49,7 @@ export interface RemoteTerminalView {
   shell?: string;
   cwd?: string;
   shellIntegrationActive: boolean;
-  agent?: 'agy' | 'claude' | 'codex';
+  agent?: 'agy' | 'claude' | 'codex' | 'omp';
   agentRunning?: boolean;
   agentState?: RemoteAgentState;
   agentStateReason?: string;
@@ -112,7 +112,7 @@ export interface RemoteTerminalKeyRequest {
 
 export interface RemoteTerminalNewRequest {
   projectId: string;
-  agent?: 'agy' | 'claude' | 'codex';
+  agent?: 'agy' | 'claude' | 'codex' | 'omp';
   resume?: boolean;
 }
 
@@ -166,7 +166,7 @@ export interface RemoteGitPrFixRequest {
 export interface RemoteWorktreeCreateRequest {
   projectId: string;
   branchName: string;
-  agent?: 'agy' | 'claude' | 'codex';
+  agent?: 'agy' | 'claude' | 'codex' | 'omp';
 }
 
 export interface RemoteActionResult {
@@ -215,7 +215,7 @@ export interface TerminalStatusEvent {
   shell?: string;
   cwd?: string;
   shellIntegrationActive: boolean;
-  agent?: 'agy' | 'claude' | 'codex';
+  agent?: 'agy' | 'claude' | 'codex' | 'omp';
   agentRunning?: boolean;
   agentState?: RemoteAgentState;
   agentStateReason?: string;

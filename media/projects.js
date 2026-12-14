@@ -12,7 +12,11 @@ const hiddenActive = document.getElementById('hidden-active');
 const connectRemote = document.getElementById('connect-remote');
 const connectLabel = connectRemote.querySelector('.connect-label');
 const dropModeBtn = document.getElementById('drop-mode');
-let state = { projects: [], active: undefined, sessions: [], remoteConnected: false, dropBehavior: 'imagesAndExternal' };
+const newTerminalBtn = document.getElementById('new-terminal');
+const newMenu = document.getElementById('new-menu');
+const newMenuFilter = document.getElementById('new-menu-filter');
+const newMenuList = document.getElementById('new-menu-list');
+let state = { projects: [], active: undefined, sessions: [], history: [], remoteConnected: false, dropBehavior: 'imagesAndExternal' };
 let receivedState = false;
 
 search.value = vscode.getState()?.query ?? '';
@@ -53,8 +57,24 @@ document.getElementById('btn-git-pr')?.addEventListener('click', () => {
 document.getElementById('btn-new-worktree')?.addEventListener('click', () => {
   if (state.active) vscode.postMessage({ type: 'newWorktree', id: state.active });
 });
-document.getElementById('new-terminal').addEventListener('click', () => {
-  if (state.active) vscode.postMessage({ type: 'newTerminal', id: state.active });
+newTerminalBtn.addEventListener('click', (event) => {
+  event.stopPropagation();
+  if (!state.active) return;
+  if (newMenu.hidden) openNewMenu();
+  else closeNewMenu();
+});
+newMenu.addEventListener('click', (event) => event.stopPropagation());
+newMenuFilter.addEventListener('input', () => renderNewMenu());
+newMenuFilter.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    closeNewMenu();
+    newTerminalBtn.focus();
+  }
+});
+document.addEventListener('click', () => closeNewMenu());
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && !newMenu.hidden) closeNewMenu();
 });
 
 window.addEventListener('message', ({ data }) => {
@@ -72,6 +92,8 @@ window.addEventListener('message', ({ data }) => {
       for (const row of list.children) markSelected(row);
     }
     if (terminalsChanged) renderTerminals();
+    if (switched) closeNewMenu();
+    else if (!newMenu.hidden) renderNewMenu();
     detail.hidden = !state.active;
     detail.dataset.projectColor = state.activeColor ?? '';
     const activeProj = state.projects.find((p) => p.id === state.active);
@@ -104,12 +126,25 @@ window.addEventListener('message', ({ data }) => {
 });
 vscode.postMessage({ type: 'ready' });
 
+const agentsOnly = document.getElementById('agents-only');
+agentsOnly.addEventListener('click', () => {
+  vscode.setState({ ...vscode.getState(), agentsOnly: !vscode.getState()?.agentsOnly });
+  renderProjects();
+});
+
 function renderProjects() {
   const query = search.value.trim().toLocaleLowerCase();
-  const visible = state.projects.filter(({ name, path, branch }) =>
-    name.toLocaleLowerCase().includes(query) ||
-    path.toLocaleLowerCase().includes(query) ||
-    (branch ?? '').toLocaleLowerCase().includes(query)
+  const withAgents = state.projects.filter(({ agents }) => agents?.length).length;
+  const filtering = Boolean(vscode.getState()?.agentsOnly) && withAgents > 0;
+  agentsOnly.hidden = withAgents === 0;
+  agentsOnly.textContent = `Only projects with agents (${withAgents})`;
+  agentsOnly.classList.toggle('active', filtering);
+  agentsOnly.setAttribute('aria-pressed', String(filtering));
+  const visible = state.projects.filter(({ name, path, branch, agents }) =>
+    (!filtering || agents?.length) && (
+      name.toLocaleLowerCase().includes(query) ||
+      path.toLocaleLowerCase().includes(query) ||
+      (branch ?? '').toLocaleLowerCase().includes(query))
   );
   replaceContent(list, visible.map(renderProject));
   search.hidden = state.projects.length === 0;
@@ -157,8 +192,33 @@ function renderProject(project) {
   const more = action('icon more', `Actions for ${project.name}`, { type: 'actions', id: project.id }, '…');
   more.setAttribute('aria-haspopup', 'dialog');
   row.append(select, terminal, more);
+  if (project.agents?.length) row.append(renderAgents(project));
   markSelected(row);
   return row;
+}
+
+const agentStatusText = { waiting: 'waiting for you', working: 'working', done: 'finished', saved: 'saved, not running' };
+const agentStatusGlyph = { waiting: '?', working: '●', done: '✓', saved: '○' };
+
+function renderAgents(project) {
+  const list = element('ul', 'agents');
+  list.setAttribute('aria-label', `Agents in ${project.name}`);
+  for (const agent of project.agents) {
+    const button = action('agent-row', `${agent.agent}, ${agentStatusText[agent.status]}: ${agent.title}`, {
+      type: 'terminal', id: project.id, sessionId: agent.terminalId
+    });
+    const head = element('span', 'agent-head');
+    const status = element('span', `agent-status status-${agent.status}`, agentStatusGlyph[agent.status]);
+    status.setAttribute('aria-hidden', 'true');
+    head.append(status, element('span', `agent-badge agent-${agent.agent}`, agent.agent), element('span', 'agent-title', agent.title));
+    if (agent.age) head.append(element('span', 'agent-age', agent.age));
+    button.append(head);
+    if (agent.preview) button.append(element('span', 'agent-preview', agent.preview));
+    const item = element('li');
+    item.append(button);
+    list.append(item);
+  }
+  return list;
 }
 
 function markSelected(row) {
@@ -339,6 +399,124 @@ function attachTerminalDropHandlers(target, getTargetInfo) {
       ...payload
     });
   });
+}
+
+function openNewMenu() {
+  newMenuFilter.value = '';
+  if (state.active) vscode.postMessage({ type: 'refreshHistory', id: state.active });
+  renderNewMenu();
+  newMenu.hidden = false;
+  newTerminalBtn.setAttribute('aria-expanded', 'true');
+  positionNewMenu();
+  newMenuFilter.focus();
+}
+
+function positionNewMenu() {
+  const rect = newTerminalBtn.getBoundingClientRect();
+  const spaceBelow = window.innerHeight - rect.bottom - 8;
+  const spaceAbove = rect.top - 8;
+  const width = Math.min(280, Math.max(200, window.innerWidth - 16));
+  newMenu.style.width = `${width}px`;
+  newMenu.style.right = `${Math.max(8, window.innerWidth - rect.right)}px`;
+  if (spaceBelow >= 220 || spaceBelow >= spaceAbove) {
+    newMenu.style.top = `${rect.bottom + 4}px`;
+    newMenu.style.bottom = 'auto';
+    newMenu.style.maxHeight = `${Math.max(140, spaceBelow)}px`;
+  } else {
+    newMenu.style.top = 'auto';
+    newMenu.style.bottom = `${window.innerHeight - rect.top + 4}px`;
+    newMenu.style.maxHeight = `${Math.max(140, spaceAbove)}px`;
+  }
+}
+
+function closeNewMenu() {
+  if (newMenu.hidden) return;
+  newMenu.hidden = true;
+  newTerminalBtn.setAttribute('aria-expanded', 'false');
+}
+
+const quickLaunchers = [
+  { key: 'terminal', badge: '›_', label: 'New Terminal', hint: 'Shell', kind: undefined },
+  { key: 'agy', badge: 'agy', label: 'Antigravity', hint: 'agy', kind: 'agy' },
+  { key: 'claude', badge: 'claude', label: 'Claude Code', hint: 'claude', kind: 'claude' },
+  { key: 'codex', badge: 'codex', label: 'Codex CLI', hint: 'codex', kind: 'codex' },
+  { key: 'omp', badge: 'omp', label: 'Oh My Pi', hint: 'omp', kind: 'omp' }
+];
+
+function formatHistoryAge(time) {
+  if (!time) return '';
+  const minutes = Math.floor((Date.now() - time) / 60000);
+  if (minutes < 1) return 'now';
+  if (minutes < 60) return `${minutes}m`;
+  if (minutes < 1440) return `${Math.floor(minutes / 60)}h`;
+  return `${Math.floor(minutes / 1440)}d`;
+}
+
+function renderNewMenu() {
+  const query = newMenuFilter.value.trim().toLocaleLowerCase();
+  const nodes = [];
+
+  const matchedLaunchers = quickLaunchers.filter((item) =>
+    !query ||
+    item.label.toLocaleLowerCase().includes(query) ||
+    item.badge.toLocaleLowerCase().includes(query)
+  );
+  if (matchedLaunchers.length) {
+    nodes.push(element('div', 'plus-menu-group', 'Start'));
+    for (const item of matchedLaunchers) {
+      const btn = element('button', 'plus-menu-item');
+      btn.type = 'button';
+      btn.setAttribute('role', 'menuitem');
+      const badge = element('span', `plus-badge ${item.key}`, item.badge);
+      const title = element('span', 'plus-item-title', item.label);
+      const hint = element('span', 'plus-item-meta', item.hint);
+      btn.append(badge, title, hint);
+      btn.addEventListener('click', () => {
+        if (!state.active) return;
+        if (item.kind) vscode.postMessage({ type: 'newAgentTerminal', id: state.active, kind: item.kind });
+        else vscode.postMessage({ type: 'newTerminal', id: state.active });
+        closeNewMenu();
+      });
+      nodes.push(btn);
+    }
+  }
+
+  const history = Array.isArray(state.history) ? state.history : [];
+  const matchedHistory = history.filter((item) => {
+    if (!query) return true;
+    return (item.title ?? '').toLocaleLowerCase().includes(query) ||
+      (item.kind ?? '').toLocaleLowerCase().includes(query);
+  });
+  if (matchedHistory.length) {
+    nodes.push(element('div', 'plus-menu-group', 'Recent Sessions'));
+    for (const item of matchedHistory) {
+      const btn = element('button', 'plus-menu-item');
+      btn.type = 'button';
+      btn.setAttribute('role', 'menuitem');
+      // Đặt badge agent ngay phía trước tiêu đề theo đúng yêu cầu
+      const badge = element('span', `plus-badge ${item.kind}`, item.kind);
+      const title = element('span', 'plus-item-title', item.title || item.sessionId);
+      title.title = `[${item.kind}] ${item.title || item.sessionId}`;
+      const meta = element('span', 'plus-item-meta', formatHistoryAge(item.updatedAt));
+      btn.append(badge, title, meta);
+      btn.addEventListener('click', () => {
+        if (!state.active) return;
+        vscode.postMessage({
+          type: 'resumeAgentHistory',
+          id: state.active,
+          kind: item.kind,
+          sessionId: item.sessionId
+        });
+        closeNewMenu();
+      });
+      nodes.push(btn);
+    }
+  }
+
+  if (!nodes.length) {
+    nodes.push(element('div', 'plus-menu-empty', 'No matching agents or sessions'));
+  }
+  newMenuList.replaceChildren(...nodes);
 }
 
 attachTerminalDropHandlers(dropZone, () => ({ id: state.active }));

@@ -4,6 +4,8 @@ import type { Projects } from './projects';
 import type { ProjectBranches } from './git';
 import { ProjectTerminals, projectKey } from './terminals';
 import type { TerminalDropBehavior } from './terminalPath';
+import type { AgentRow } from './agentBoard';
+import type { ProjectHistoryItem } from './agentTitles';
 
 export class ProjectsView implements vscode.WebviewViewProvider {
   private view?: vscode.WebviewView;
@@ -17,7 +19,10 @@ export class ProjectsView implements vscode.WebviewViewProvider {
     private readonly branches: ProjectBranches,
     private readonly isRemoteConnected: () => boolean = () => false,
     private readonly getDropBehavior: () => TerminalDropBehavior = () => 'imagesAndExternal',
-    private readonly getProjectGitMeta: (id: string) => { changedFilesCount?: number; isWorktree?: boolean } | undefined = () => undefined
+    private readonly getProjectGitMeta: (id: string) => { changedFilesCount?: number; isWorktree?: boolean } | undefined = () => undefined,
+    private readonly getAgents: (id: string) => readonly AgentRow[] = () => [],
+    private readonly getHistory: (id: string) => readonly ProjectHistoryItem[] = () => [],
+    private readonly loadHistory: (id: string) => Promise<void> = async () => {}
   ) {}
 
   resolveWebviewView(view: vscode.WebviewView): void {
@@ -67,7 +72,20 @@ export class ProjectsView implements vscode.WebviewViewProvider {
             void vscode.commands.executeCommand('orcal.newTerminal', message.id);
             break;
           case 'newAgentTerminal':
-            void vscode.commands.executeCommand('orcal.newAgentTerminal', message.id);
+            void vscode.commands.executeCommand(
+              'orcal.newAgentTerminal',
+              message.id,
+              'kind' in message && typeof message.kind === 'string' ? message.kind : undefined
+            );
+            break;
+          case 'resumeAgentHistory':
+            if ('kind' in message && typeof message.kind === 'string' &&
+                'sessionId' in message && typeof message.sessionId === 'string') {
+              void vscode.commands.executeCommand('orcal.resumeAgentHistory', message.id, message.kind, message.sessionId);
+            }
+            break;
+          case 'refreshHistory':
+            void this.loadHistory(message.id).then(() => this.refresh());
             break;
           case 'reviewDiff':
             void vscode.commands.executeCommand('orcal.reviewProjectDiff', message.id);
@@ -122,6 +140,7 @@ export class ProjectsView implements vscode.WebviewViewProvider {
     </button>
   </div>
   <input id="search" type="search" placeholder="Filter projects" aria-label="Filter projects" hidden>
+  <button id="agents-only" class="mode-pill" type="button" aria-pressed="false" hidden>Only projects with agents</button>
   <ul id="projects" aria-label="Workspace projects"></ul>
   <section id="empty" hidden>
     <p>Add folders to switch between projects and open their terminals.</p>
@@ -146,13 +165,17 @@ export class ProjectsView implements vscode.WebviewViewProvider {
         <div class="section-actions">
           <button id="drop-mode" class="mode-pill" type="button" title="Configure how files/images dropped onto terminals are handled">Drop: Img→Link</button>
           <button id="new-agent-terminal" class="mode-pill agent-launcher" type="button" aria-label="New AI Agent terminal" title="Open AI Agent terminal (Claude, Codex, Agy)">+ Agent</button>
-          <button id="new-terminal" class="icon" type="button" aria-label="New terminal tab" title="New terminal tab">+</button>
+          <button id="new-terminal" class="icon" type="button" aria-label="New terminal or resume session" title="New terminal or resume session" aria-haspopup="menu" aria-expanded="false">+</button>
         </div>
       </header>
       <ul id="terminals"></ul>
       <p id="no-terminals" class="section-status" hidden>No terminals open</p>
       <div id="terminal-drop-zone" class="drop-zone" hidden>Drop files or images to insert path into terminal</div>
     </section>
+  </div>
+  <div id="new-menu" class="plus-menu" role="menu" hidden>
+    <input id="new-menu-filter" type="search" placeholder="Filter agents or sessions…" aria-label="Filter agents or sessions">
+    <div id="new-menu-list" class="plus-menu-list"></div>
   </div>
 </body>
 </html>`;
@@ -181,13 +204,15 @@ export class ProjectsView implements vscode.WebviewViewProvider {
         branch: this.branches.get(id),
         changedFilesCount: gitMeta?.changedFilesCount ?? 0,
         isWorktree: Boolean(gitMeta?.isWorktree),
-        sessionCount: counts.get(projectKey(id)) ?? 0
+        sessionCount: counts.get(projectKey(id)) ?? 0,
+        agents: this.getAgents(id)
       };
     });
     const hidden = this.projects.hiddenFolders;
     const hiddenActive = hidden.find(({ uri }) => uri.toString() === active)?.name;
+    const history = active ? this.getHistory(active) : [];
     const state = {
-      type: 'state', active, projects, sessions, hiddenCount: hidden.length, hiddenActive, compact: this.projects.compact,
+      type: 'state', active, projects, sessions, history, hiddenCount: hidden.length, hiddenActive, compact: this.projects.compact,
       activeName: this.projects.find(active)?.name, activeColor: active ? this.projects.color(active) : undefined,
       remoteConnected: this.isRemoteConnected(),
       dropBehavior: this.getDropBehavior()
