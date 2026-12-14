@@ -16,6 +16,7 @@ export type TunnelProviderKind =
   | 'publicUrl'
   | 'customCommand'
   | 'cloudflared'
+  | 'ssh'
   | 'vscodeExternalUri'
   | 'none';
 
@@ -24,7 +25,7 @@ export type RemoteTerminalStatus = 'open' | 'running' | 'unavailable';
 export type RemoteAgentState = 'idle' | 'working' | 'needs_input' | 'done';
 
 export interface RemoteTunnelProgress {
-  stage: 'downloading' | 'extracting' | 'connecting';
+  stage: 'downloading' | 'extracting' | 'verifying' | 'connecting';
   percent?: number;
   message: string;
 }
@@ -262,4 +263,7 @@ export interface RemoteSessionInfo {
   qrError?: string;
   tunnel: RemoteTunnelState;
   connectedClients: number;
+  cloudflaredInstalled?: boolean;
+  installHint?: { label: string; command: string };
+  autoReconnecting?: boolean;
 }

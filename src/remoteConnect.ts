@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import * as path from 'node:path';
 import * as vscode from 'vscode';
 import {
   ensureManagedCloudflared,
@@ -7,6 +8,7 @@ import {
 import { renderQrSvg } from './qr';
 import { RemoteServer } from './remoteServer';
 import {
+  resolveCloudflaredBinary,
   resolveLanDiscovery,
   TunnelManager,
   type TunnelManagerDependencies,
@@ -38,6 +40,7 @@ interface RemoteConnectConfig {
   tunnelCommand: string;
   cloudflaredPath: string;
   autoInstallCloudflared: boolean;
+  autoFallbackSsh: boolean;
   allowInteraction: boolean;
   persistToken: boolean;
 }
@@ -74,6 +77,11 @@ export class RemoteConnectController implements vscode.Disposable {
   private selectedLanIp: string | undefined;
   private broadcastTimer: ReturnType<typeof setTimeout> | undefined;
   private startInFlight: Promise<RemoteSessionInfo> | undefined;
+  private prewarmAbort: AbortController | undefined;
+  private autoReconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  private tunnelWasConnected = false;
+  private autoReconnectAttempts = 0;
+  private tunnelStartInFlight = false;
   private disposed = false;
 
   constructor(
@@ -94,9 +102,10 @@ export class RemoteConnectController implements vscode.Disposable {
       ensureManagedCloudflared:
         tunnelDeps.ensureManagedCloudflared ??
         (storageDir
-          ? (onProgress, signal) =>
+          ? (onProgress, signal, opts) =>
               ensureManagedCloudflared({
                 storageDir,
+                force: opts?.force,
                 onProgress: (p) => onProgress({ stage: p.stage, percent: p.percent }),
                 signal,
               })
@@ -109,8 +118,33 @@ export class RemoteConnectController implements vscode.Disposable {
         }),
     });
 
-    this.tunnelStateSub = this.tunnelManager.onDidChangeState(() => {
-      if (!this.disposed && this.running) {
+    this.tunnelStateSub = this.tunnelManager.onDidChangeState((tunnelState) => {
+      if (this.disposed) {
+        return;
+      }
+      if (tunnelState.status === 'connected') {
+        this.tunnelWasConnected = true;
+        this.autoReconnectAttempts = 0;
+        this.clearAutoReconnect(false);
+      } else if (
+        this.running &&
+        this.mode === 'remote' &&
+        !this.tunnelStartInFlight &&
+        tunnelState.status === 'error' &&
+        this.tunnelWasConnected &&
+        this.autoReconnectAttempts < 3 &&
+        !this.autoReconnectTimer
+      ) {
+        const delayMs = [1500, 4000, 9000][this.autoReconnectAttempts++] ?? 9000;
+        this.autoReconnectTimer = setTimeout(() => {
+          this.autoReconnectTimer = undefined;
+          if (!this.disposed && this.running && this.mode === 'remote') {
+            void this.startTunnelInternal(false);
+          }
+        }, delayMs);
+        this.autoReconnectTimer.unref?.();
+      }
+      if (this.running) {
         this.updatePanel();
         this.emitChange();
       }
@@ -151,6 +185,8 @@ export class RemoteConnectController implements vscode.Disposable {
   async stop(): Promise<void> {
     clearTimeout(this.broadcastTimer);
     this.broadcastTimer = undefined;
+    this.abortPrewarm();
+    this.clearAutoReconnect(true);
 
     this.running = false;
     this.port = undefined;
@@ -207,6 +243,9 @@ export class RemoteConnectController implements vscode.Disposable {
       return this.getSessionInfo();
     }
     this.mode = mode;
+    if (mode === 'lan') {
+      this.clearAutoReconnect(true);
+    }
 
     if (this.running && mode === 'remote') {
       const tunnel = this.tunnelManager.getState();
@@ -318,11 +357,18 @@ export class RemoteConnectController implements vscode.Disposable {
       }
     }
 
+    const cfg = this.readConfig();
+    const cloudflaredInstalled = Boolean(
+      resolveCloudflaredBinary(cfg.cloudflaredPath, {
+        managedPath: this.storageDir ? getManagedCloudflaredPath(this.storageDir) : undefined,
+      })
+    );
+
     return {
       running: true,
       mode: this.mode,
       allowInteraction: this.allowInteraction,
-      tokenPersisted: this.readConfig().persistToken && Boolean(this.state),
+      tokenPersisted: cfg.persistToken && Boolean(this.state),
       port: this.port,
       token: this.token,
       lanIps: lan.lanIps,
@@ -335,6 +381,9 @@ export class RemoteConnectController implements vscode.Disposable {
       qrError,
       tunnel,
       connectedClients: this.server?.getConnectedClientCount() ?? 0,
+      cloudflaredInstalled,
+      installHint: this.getPlatformInstallHint(),
+      autoReconnecting: Boolean(this.autoReconnectTimer),
     };
   }
 
@@ -435,6 +484,8 @@ export class RemoteConnectController implements vscode.Disposable {
       return;
     }
     this.disposed = true;
+    this.abortPrewarm();
+    this.clearAutoReconnect(true);
     this.disposePanelOnly();
     void this.stop().finally(() => {
       this.tunnelStateSub.dispose();
@@ -525,27 +576,120 @@ export class RemoteConnectController implements vscode.Disposable {
       }
       this.updatePanel();
       this.emitChange();
+    } else {
+      this.prewarmManagedTunnelInBackground(config);
     }
 
     return this.getSessionInfo();
+  }
+
+  private abortPrewarm(): void {
+    const ac = this.prewarmAbort;
+    this.prewarmAbort = undefined;
+    if (ac && !ac.signal.aborted) {
+      ac.abort();
+    }
+  }
+
+  private clearAutoReconnect(resetHistory: boolean): void {
+    if (this.autoReconnectTimer) {
+      clearTimeout(this.autoReconnectTimer);
+      this.autoReconnectTimer = undefined;
+    }
+    if (resetHistory) {
+      this.tunnelWasConnected = false;
+      this.autoReconnectAttempts = 0;
+    }
+  }
+
+  private prewarmManagedTunnelInBackground(config: RemoteConnectConfig): void {
+    if (
+      this.disposed ||
+      !this.storageDir ||
+      !config.autoInstallCloudflared ||
+      config.publicUrl.trim() ||
+      config.tunnelCommand.trim()
+    ) {
+      return;
+    }
+    const existing = resolveCloudflaredBinary(config.cloudflaredPath, {
+      managedPath: getManagedCloudflaredPath(this.storageDir),
+    });
+    if (existing) {
+      return;
+    }
+    this.abortPrewarm();
+    const ac = new AbortController();
+    this.prewarmAbort = ac;
+    void ensureManagedCloudflared({
+      storageDir: this.storageDir,
+      signal: ac.signal,
+    })
+      .catch(() => {
+        // Pre-warm is best-effort; errors are surfaced if the user activates Remote mode.
+      })
+      .finally(() => {
+        if (this.prewarmAbort === ac) {
+          this.prewarmAbort = undefined;
+        }
+      });
   }
 
   private async startTunnelInternal(forceInstall = false): Promise<void> {
     if (!this.running || this.port === undefined || !this.token) {
       return;
     }
+    this.clearAutoReconnect(false);
+    if (forceInstall) {
+      this.tunnelWasConnected = false;
+      this.autoReconnectAttempts = 0;
+    }
     const config = this.readConfig();
-    await this.tunnelManager.start({
-      port: this.port,
-      token: this.token,
-      publicUrl: config.publicUrl,
-      tunnelCommand: config.tunnelCommand,
-      cloudflaredPath: config.cloudflaredPath,
-      managedCloudflaredPath: this.storageDir
-        ? getManagedCloudflaredPath(this.storageDir)
-        : undefined,
-      autoInstallCloudflared: forceInstall ? true : config.autoInstallCloudflared,
-    });
+    this.tunnelStartInFlight = true;
+    try {
+      await this.tunnelManager.start({
+        port: this.port,
+        token: this.token,
+        publicUrl: config.publicUrl,
+        tunnelCommand: config.tunnelCommand,
+        cloudflaredPath: config.cloudflaredPath,
+        managedCloudflaredPath: this.storageDir
+          ? getManagedCloudflaredPath(this.storageDir)
+          : undefined,
+        autoInstallCloudflared: forceInstall ? true : config.autoInstallCloudflared,
+        forceInstallCloudflared: forceInstall,
+        autoSshFallback: config.autoFallbackSsh,
+        sshKnownHostsPath: this.storageDir ? path.join(this.storageDir, 'ssh_known_hosts') : undefined,
+      });
+    } finally {
+      this.tunnelStartInFlight = false;
+    }
+    if (!this.disposed && this.running) {
+      this.updatePanel();
+      this.emitChange();
+    }
+  }
+
+  private getPlatformInstallHint(
+    platform: NodeJS.Platform = process.platform
+  ): { label: string; command: string } {
+    if (platform === 'darwin') {
+      return {
+        label: 'Install Cloudflare Tunnel (macOS Homebrew):',
+        command: 'brew install cloudflared',
+      };
+    }
+    if (platform === 'win32') {
+      return {
+        label: 'Install Cloudflare Tunnel (Windows Winget):',
+        command: 'winget install --id Cloudflare.cloudflared',
+      };
+    }
+    return {
+      label: 'Install Cloudflare Tunnel (Linux):',
+      command:
+        'curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o ~/.local/bin/cloudflared && chmod +x ~/.local/bin/cloudflared',
+    };
   }
 
   private readConfig(): RemoteConnectConfig {
@@ -563,6 +707,7 @@ export class RemoteConnectController implements vscode.Disposable {
     const tunnelCommand = cfg.get<string>('tunnelCommand', '') ?? '';
     const cloudflaredPath = cfg.get<string>('cloudflaredPath', 'cloudflared') ?? 'cloudflared';
     const autoInstallCloudflared = cfg.get<boolean>('autoInstallCloudflared', true) !== false;
+    const autoFallbackSsh = cfg.get<boolean>('autoFallbackSsh', true) !== false;
     const allowInteraction = cfg.get<boolean>('allowInteraction', true) !== false;
     const persistToken = cfg.get<boolean>('persistToken', true) !== false;
 
@@ -574,6 +719,7 @@ export class RemoteConnectController implements vscode.Disposable {
       tunnelCommand,
       cloudflaredPath,
       autoInstallCloudflared,
+      autoFallbackSsh,
       allowInteraction,
       persistToken,
     };
@@ -697,8 +843,9 @@ export class RemoteConnectController implements vscode.Disposable {
         }
         break;
       }
+      case 'copyInstallCommand':
       case 'copyBrewCommand':
-        await vscode.env.clipboard.writeText('brew install cloudflared');
+        await vscode.env.clipboard.writeText(this.getPlatformInstallHint().command);
         void this.panel?.webview.postMessage({ type: 'copied', target: 'brew' });
         break;
       case 'openSettings':
@@ -724,7 +871,7 @@ export class RemoteConnectController implements vscode.Disposable {
     }
 
     const defaultCommand =
-      '/usr/bin/ssh -o ExitOnForwardFailure=yes -R 80:127.0.0.1:{port} nokey@localhost.run';
+      'ssh -T -n -o PubkeyAuthentication=no -o StrictHostKeyChecking=accept-new -o NumberOfPasswordPrompts=0 -o ServerAliveInterval=20 -o ExitOnForwardFailure=yes -R 80:127.0.0.1:{port} nokey@localhost.run';
     const command = await vscode.window.showInputBox({
       title: 'Configure SSH Tunnel Command',
       prompt:
@@ -1163,13 +1310,13 @@ export class RemoteConnectController implements vscode.Disposable {
       <section id="remediation-card" class="card remediation" hidden>
         <h2 id="remediation-title">Remote Internet Tunnel Unavailable</h2>
         <p id="remediation-error"></p>
-        <div class="code-row">
-          <span>Install Cloudflare Tunnel (macOS Homebrew):</span>
-          <code>brew install cloudflared</code>
+        <div id="manual-install-row" class="code-row">
+          <span id="manual-install-label">Install Cloudflare Tunnel:</span>
+          <code id="manual-install-code">brew install cloudflared</code>
           <button id="copy-brew-btn" class="btn secondary" type="button">Copy Command</button>
         </div>
         <div class="actions-group">
-          <button id="install-cloudflared-btn" class="btn" type="button">Install Built-in Tunnel</button>
+          <button id="install-cloudflared-btn" class="btn" type="button">Auto-Setup Built-in Tunnel</button>
           <button id="open-settings-btn" class="btn secondary" type="button">Open Remote Connect Settings</button>
           <button id="ssh-tunnel-btn" class="btn secondary" type="button">Configure SSH Tunnel…</button>
           <button id="retry-tunnel-btn" class="btn secondary" type="button">Retry Tunnel</button>
@@ -1216,6 +1363,10 @@ export class RemoteConnectController implements vscode.Disposable {
       const remediationCard = document.getElementById('remediation-card');
       const remediationTitle = document.getElementById('remediation-title');
       const remediationError = document.getElementById('remediation-error');
+      const manualInstallRow = document.getElementById('manual-install-row');
+      const manualInstallLabel = document.getElementById('manual-install-label');
+      const manualInstallCode = document.getElementById('manual-install-code');
+      const installCloudflaredBtn = document.getElementById('install-cloudflared-btn');
       const copyBrewBtn = document.getElementById('copy-brew-btn');
       const restartTunnelBtn = document.getElementById('restart-tunnel-btn');
 
@@ -1252,6 +1403,7 @@ export class RemoteConnectController implements vscode.Disposable {
         if (info.tunnel.status === 'connected') return { text: 'Listening', cls: 'ok' };
         if (info.tunnel.status === 'downloading') return { text: 'Installing Tunnel…', cls: 'warn' };
         if (info.tunnel.status === 'connecting') return { text: 'Tunnel Connecting…', cls: 'warn' };
+        if (info.autoReconnecting) return { text: 'Reconnecting…', cls: 'warn' };
         if (info.tunnel.status === 'error') return { text: 'Tunnel Error', cls: 'err' };
         return { text: 'Tunnel Unavailable', cls: 'warn' };
       }
@@ -1334,8 +1486,18 @@ export class RemoteConnectController implements vscode.Disposable {
               ? 'Remote Internet Tunnel Error'
               : 'Remote Internet Tunnel Unavailable';
           remediationError.textContent =
-            info.tunnel.error ||
-            'No Internet tunnel provider is active. Configure publicUrl, tunnelCommand, or install cloudflared.';
+            (info.tunnel.error ||
+              'No Internet tunnel provider is active. Configure publicUrl, tunnelCommand, or install cloudflared.') +
+            (info.autoReconnecting ? ' (Auto-reconnecting…)' : '');
+          const showManualInstall = info.cloudflaredInstalled !== true && Boolean(info.installHint);
+          manualInstallRow.hidden = !showManualInstall;
+          if (showManualInstall && info.installHint) {
+            manualInstallLabel.textContent = info.installHint.label;
+            manualInstallCode.textContent = info.installHint.command;
+          }
+          installCloudflaredBtn.textContent = info.cloudflaredInstalled
+            ? 'Auto-Setup & Repair Tunnel'
+            : 'Auto-Setup Built-in Tunnel';
         }
 
         const hasUrl = Boolean(info.activeUrl);
@@ -1374,8 +1536,8 @@ export class RemoteConnectController implements vscode.Disposable {
         if (currentInfo) render(currentInfo);
       });
       copyUrlBtn.addEventListener('click', () => vscode.postMessage({ type: 'copyUrl' }));
-      copyBrewBtn.addEventListener('click', () => vscode.postMessage({ type: 'copyBrewCommand' }));
-      document.getElementById('install-cloudflared-btn').addEventListener('click', () => vscode.postMessage({ type: 'installCloudflared' }));
+      copyBrewBtn.addEventListener('click', () => vscode.postMessage({ type: 'copyInstallCommand' }));
+      installCloudflaredBtn.addEventListener('click', () => vscode.postMessage({ type: 'installCloudflared' }));
       document.getElementById('open-settings-btn').addEventListener('click', () => vscode.postMessage({ type: 'openSettings' }));
       document.getElementById('ssh-tunnel-btn').addEventListener('click', () => vscode.postMessage({ type: 'configureSshTunnel' }));
       document.getElementById('retry-tunnel-btn').addEventListener('click', () => vscode.postMessage({ type: 'restartTunnel' }));

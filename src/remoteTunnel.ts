@@ -5,7 +5,9 @@ import * as path from 'node:path';
 import { spawn, type SpawnOptions } from 'node:child_process';
 import type { RemoteTunnelState } from './remoteTypes.js';
 
-const DEFAULT_STARTUP_TIMEOUT_MS = 25_000;
+const DEFAULT_STARTUP_TIMEOUT_MS = 35_000;
+const DEFAULT_READINESS_TIMEOUT_MS = 18_000;
+const DEFAULT_EDGE_HAIRPIN_GRACE_MS = 5_000;
 const DEFAULT_STOP_GRACE_MS = 2_000;
 const DEFAULT_READINESS_RETRY_MS = 600;
 const STANDARD_CLOUDFLARED_PATHS = [
@@ -13,9 +15,34 @@ const STANDARD_CLOUDFLARED_PATHS = [
   '/usr/local/bin/cloudflared',
   '/usr/bin/cloudflared',
 ] as const;
+const PUBLIC_DNS_SERVERS = ['1.1.1.1', '1.0.0.1', '8.8.8.8', '8.8.4.4'];
 
-const CLOUDFLARED_URL_REGEX = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i;
+const CLOUDFLARED_URL_REGEX =
+  /https:\/\/(?!(?:api|www|developers|dash|community)\.trycloudflare\.com(?:\/|$|\b))[a-z0-9][a-z0-9-]*\.trycloudflare\.com/i;
+const CLOUDFLARED_EDGE_REGISTERED_REGEX =
+  /Registered tunnel connection\b|Connection [0-9a-f-]+ registered\b/i;
 const GENERIC_URL_REGEX = /https?:\/\/[^\s"'<>]+/gi;
+const SSH_BANNER_IGNORED_HOSTS = new Set([
+  'localhost.run',
+  'www.localhost.run',
+  'admin.localhost.run',
+  'docs.localhost.run',
+  'status.localhost.run',
+  'blog.localhost.run',
+  'help.localhost.run',
+  'twitter.com',
+  'www.twitter.com',
+  'x.com',
+  'www.x.com',
+  't.co',
+  'github.com',
+  'www.github.com',
+  'pinggy.io',
+  'www.pinggy.io',
+  'dashboard.pinggy.io',
+  'a.pinggy.io',
+  'free.pinggy.io',
+]);
 
 export interface TunnelSpawnedProcess {
   stdout: NodeJS.ReadableStream | null;
@@ -40,8 +67,9 @@ export interface TunnelManagerDependencies {
   spawnProcess?: SpawnTunnelProcess;
   resolveExternalUri?: (localUrl: string) => Promise<string | undefined>;
   ensureManagedCloudflared?: (
-    onProgress: (p: { stage: 'downloading' | 'extracting'; percent?: number }) => void,
-    signal: AbortSignal
+    onProgress: (p: { stage: 'downloading' | 'extracting' | 'verifying'; percent?: number }) => void,
+    signal: AbortSignal,
+    options?: { force?: boolean }
   ) => Promise<string | undefined>;
   waitForTunnelReady?: (baseUrl: string, signal: AbortSignal) => Promise<void>;
   existsSync?: (filePath: string) => boolean;
@@ -59,6 +87,9 @@ export interface TunnelStartOptions {
   cloudflaredPath?: string;
   managedCloudflaredPath?: string;
   autoInstallCloudflared?: boolean;
+  forceInstallCloudflared?: boolean;
+  autoSshFallback?: boolean;
+  sshKnownHostsPath?: string;
 }
 
 export interface LanDiscoveryOptions {
@@ -217,12 +248,7 @@ export function appendTokenToUrl(baseUrl: string, token: string): string {
   return parsed.toString();
 }
 
-export function extractExternalUrlFromOutput(
-  rawText: string,
-  specificPattern?: RegExp,
-  options: { requireTerminated?: boolean } = {}
-): string | undefined {
-  const requireTerminated = options.requireTerminated === true;
+function cleanOutputForUrlMatching(rawText: string, requireTerminated: boolean): string {
   const cleaned = requireTerminated
     ? rawText
         .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, ' ')
@@ -231,13 +257,37 @@ export function extractExternalUrlFromOutput(
         .replace(/\x1b/g, ' ')
         .replace(/\r/g, '\n')
     : stripAnsiCodes(rawText);
-  if (!cleaned) return undefined;
+  return cleaned;
+}
 
-  const isTerminatedAt = (endIdx: number): boolean => {
-    if (!requireTerminated) return true;
-    if (endIdx >= cleaned.length) return false;
-    return /[\s"'<>()[\]{}|,;\n]/.test(cleaned[endIdx]);
-  };
+function isUrlTerminatedAt(cleaned: string, endIdx: number, requireTerminated: boolean): boolean {
+  if (!requireTerminated) return true;
+  if (endIdx >= cleaned.length) return false;
+  return /[\s"'<>()[\]{}|,;\n]/.test(cleaned[endIdx]);
+}
+
+function parseValidTunnelHttpsUrl(candidate: string): string | undefined {
+  const trimmed = candidate.replace(/[.,;:!?)\]}]+$/g, '');
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    if (parsed.protocol !== 'https:' || !host || isLoopbackHost(host) || SSH_BANNER_IGNORED_HOSTS.has(host)) {
+      return undefined;
+    }
+    return trimmed;
+  } catch {
+    return undefined;
+  }
+}
+
+export function extractExternalUrlFromOutput(
+  rawText: string,
+  specificPattern?: RegExp,
+  options: { requireTerminated?: boolean } = {}
+): string | undefined {
+  const requireTerminated = options.requireTerminated === true;
+  const cleaned = cleanOutputForUrlMatching(rawText, requireTerminated);
+  if (!cleaned) return undefined;
 
   if (specificPattern) {
     const flags = specificPattern.flags.includes('g')
@@ -248,7 +298,7 @@ export function extractExternalUrlFromOutput(
     while ((match = re.exec(cleaned)) !== null) {
       const candidate = match[0];
       const endIdx = match.index + candidate.length;
-      if (isTerminatedAt(endIdx)) {
+      if (isUrlTerminatedAt(cleaned, endIdx, requireTerminated)) {
         return candidate;
       }
     }
@@ -260,7 +310,7 @@ export function extractExternalUrlFromOutput(
   while ((match = re.exec(cleaned)) !== null) {
     const rawMatch = match[0];
     const endIdx = match.index + rawMatch.length;
-    if (!isTerminatedAt(endIdx)) {
+    if (!isUrlTerminatedAt(cleaned, endIdx, requireTerminated)) {
       continue;
     }
     const trimmed = rawMatch.replace(/[.,;:!?)\]}]+$/g, '');
@@ -276,6 +326,49 @@ export function extractExternalUrlFromOutput(
       // Skip invalid URL candidates
     }
   }
+  return undefined;
+}
+
+/**
+ * Extracts a tunnel HTTPS URL from SSH tunnel providers (`localhost.run`, `pinggy.io`,
+ * etc.) while ignoring welcome-banner documentation/social links.
+ */
+export function extractSshTunnelUrl(
+  rawText: string,
+  options: { requireTerminated?: boolean } = {}
+): string | undefined {
+  const requireTerminated = options.requireTerminated === true;
+  const cleaned = cleanOutputForUrlMatching(rawText, requireTerminated);
+  if (!cleaned) return undefined;
+
+  const tlsTerminationRe = /tunneled with tls termination[,:\s]+(https:\/\/[^\s"'<>]+)/gi;
+  let match: RegExpExecArray | null;
+  while ((match = tlsTerminationRe.exec(cleaned)) !== null) {
+    const endIdx = match.index + match[0].length;
+    if (!isUrlTerminatedAt(cleaned, endIdx, requireTerminated)) {
+      continue;
+    }
+    const valid = parseValidTunnelHttpsUrl(match[1]);
+    if (valid) return valid;
+  }
+
+  const jsonAddrRe = /"address"\s*:\s*"((?:https?:\/\/)?[a-z0-9-]+(?:\.[a-z0-9-]+)+\.[a-z]{2,})"/gi;
+  while ((match = jsonAddrRe.exec(cleaned)) !== null) {
+    const rawAddr = match[1].includes('://') ? match[1] : `https://${match[1]}`;
+    const valid = parseValidTunnelHttpsUrl(rawAddr);
+    if (valid) return valid;
+  }
+
+  const httpsRe = /https:\/\/[^\s"'<>]+/gi;
+  while ((match = httpsRe.exec(cleaned)) !== null) {
+    const endIdx = match.index + match[0].length;
+    if (!isUrlTerminatedAt(cleaned, endIdx, requireTerminated)) {
+      continue;
+    }
+    const valid = parseValidTunnelHttpsUrl(match[0]);
+    if (valid) return valid;
+  }
+
   return undefined;
 }
 
@@ -326,6 +419,125 @@ export function resolveCloudflaredBinary(
   return undefined;
 }
 
+export function resolveSshBinary(
+  deps: Pick<TunnelManagerDependencies, 'existsSync' | 'env' | 'platform'> = {}
+): string | undefined {
+  const existsSync = deps.existsSync ?? fs.existsSync;
+  const env = deps.env ?? process.env;
+  const platform = deps.platform ?? process.platform;
+  const binaryName = platform === 'win32' ? 'ssh.exe' : 'ssh';
+
+  const pathVar = env.PATH ?? '';
+  if (pathVar) {
+    for (const dir of pathVar.split(path.delimiter)) {
+      if (!dir) continue;
+      const full = path.join(dir, binaryName);
+      if (existsSync(full)) {
+        return full;
+      }
+    }
+  }
+
+  const fallbacks =
+    platform === 'win32'
+      ? [path.join(env.SystemRoot || 'C:\\Windows', 'System32', 'OpenSSH', 'ssh.exe')]
+      : ['/usr/bin/ssh', '/bin/ssh', '/opt/homebrew/bin/ssh', '/usr/local/bin/ssh'];
+  for (const fallback of fallbacks) {
+    if (existsSync(fallback)) {
+      return fallback;
+    }
+  }
+
+  return undefined;
+}
+
+export function formatOpenSshOptionPath(filePath: string): string {
+  return /\s/.test(filePath) ? `"${filePath.replace(/"/g, '\\"')}"` : filePath;
+}
+
+export function buildNonInteractiveSshArgs(
+  port: number,
+  knownHostsPath?: string,
+  target: 'localhost.run' | 'pinggy' = 'localhost.run'
+): string[] {
+  const baseArgs = [
+    '-T',
+    '-n',
+    ...(target === 'pinggy' ? ['-p', '443'] : []),
+    '-o', 'PubkeyAuthentication=no',
+    '-o', 'StrictHostKeyChecking=accept-new',
+    ...(knownHostsPath
+      ? ['-o', `UserKnownHostsFile=${formatOpenSshOptionPath(knownHostsPath)}`]
+      : []),
+    '-o', 'NumberOfPasswordPrompts=0',
+    '-o', 'ConnectTimeout=10',
+    '-o', 'ServerAliveInterval=20',
+    '-o', 'ServerAliveCountMax=3',
+    '-o', 'ExitOnForwardFailure=yes',
+  ];
+  return target === 'pinggy'
+    ? [...baseArgs, '-R', `0:127.0.0.1:${port}`, 'a.pinggy.io']
+    : [...baseArgs, '-R', `80:127.0.0.1:${port}`, 'nokey@localhost.run'];
+}
+
+function summarizeTunnelFailure(
+  provider: 'customCommand' | 'cloudflared' | 'ssh',
+  baseMessage: string,
+  diagnosticLog: string,
+  edgeRegistered: boolean
+): string {
+  const text = diagnosticLog.trim();
+  if (!text) {
+    return baseMessage;
+  }
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  if (provider === 'cloudflared') {
+    if (/x509:|certificate signed by unknown authority|tls:\s*failed to verify certificate/i.test(text)) {
+      return `${baseMessage} (TLS certificate verification failed — check corporate proxy/VPN root CA)`;
+    }
+    const quickFail = [...lines].reverse().find((l) => /failed to request quick Tunnel/i.test(l));
+    if (quickFail) {
+      return `${baseMessage} (${quickFail.slice(0, 180)})`;
+    }
+    if (
+      /7844|dial tcp|i\/o timeout|connection refused|network is unreachable|no route to host/i.test(text) &&
+      !edgeRegistered
+    ) {
+      return `${baseMessage} (Cloudflare edge unreachable — outbound port 7844 or DNS may be blocked on this network)`;
+    }
+    const cfErrorLine = [...lines]
+      .reverse()
+      .find((l) => /\b(?:ERR|FTL)\b|error/i.test(l) && !/^Use\b/i.test(l));
+    if (cfErrorLine) {
+      const cleanedLine = cfErrorLine.replace(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s+(?:ERR|FTL)\s+/i, '');
+      return `${baseMessage} (${cleanedLine.slice(0, 180)})`;
+    }
+  }
+
+  if (provider === 'ssh') {
+    const sshReason = [...lines]
+      .reverse()
+      .find(
+        (l) =>
+          !/if you get a permission denied|check the faq|follow your favourite|welcome to localhost\.run/i.test(
+            l
+          ) &&
+          /Permission denied|Host key verification failed|Connection timed out|Connection refused|Could not resolve hostname|port forwarding failed|remote port forwarding failed|kex_exchange_identification/i.test(
+            l
+          )
+      );
+    if (sshReason) {
+      return `${baseMessage} (${sshReason.slice(0, 180)})`;
+    }
+  }
+
+  return baseMessage;
+}
+
 function createAbortError(message = 'Operation aborted.'): Error {
   const err = new Error(message);
   err.name = 'AbortError';
@@ -349,12 +561,43 @@ function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+async function resolveViaCloudflareDoh(
+  hostname: string,
+  signal: AbortSignal
+): Promise<boolean> {
+  if (typeof globalThis.fetch !== 'function' || signal.aborted) {
+    return false;
+  }
+  const dohSignal =
+    typeof AbortSignal.any === 'function' && typeof AbortSignal.timeout === 'function'
+      ? AbortSignal.any([signal, AbortSignal.timeout(2500)])
+      : signal;
+  try {
+    const res = await globalThis.fetch(
+      `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(hostname)}&type=A`,
+      {
+        method: 'GET',
+        headers: { Accept: 'application/dns-json' },
+        signal: dohSignal,
+      }
+    );
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      return false;
+    }
+    const data = (await res.json()) as { Answer?: unknown[] } | undefined;
+    return Array.isArray(data?.Answer) && data.Answer.length > 0;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Waits for DNS via c-ares (`dns.promises.Resolver`) so polling a newly minted
- * quick-tunnel subdomain does not poison the OS (`mDNSResponder`) negative DNS cache,
- * then polls `${baseUrl}/api/state` through Cloudflare's edge until the request
- * reaches the local RemoteServer (returns 401/2xx/3xx/403/405 rather than
- * Cloudflare 530 / Error 1033 or transient DNS/network errors).
+ * Waits for DNS via c-ares (`dns.promises.Resolver` pointed directly at public
+ * resolvers so polling a newly minted quick-tunnel subdomain never poisons the OS
+ * or corporate LAN DNS negative cache), with a Cloudflare DoH fallback when UDP 53
+ * is blocked, then polls `${baseUrl}/api/state` until the request reaches the
+ * local RemoteServer (401/2xx/3xx/403).
  */
 export async function waitForCloudflaredReachable(
   baseUrl: string,
@@ -368,8 +611,13 @@ export async function waitForCloudflaredReachable(
 
   if (fetchFn === globalThis.fetch) {
     const hostname = new URL(baseUrl).hostname;
-    const resolver = new dns.promises.Resolver();
-    const dnsDeadline = Date.now() + 12_000;
+    const resolver = new dns.promises.Resolver({ timeout: 2000, tries: 1 });
+    try {
+      resolver.setServers(PUBLIC_DNS_SERVERS);
+    } catch {
+      // Ignore if setting custom DNS servers fails on restricted platforms
+    }
+    const dnsDeadline = Date.now() + 6_000;
 
     while (Date.now() < dnsDeadline) {
       if (signal.aborted) {
@@ -396,13 +644,15 @@ export async function waitForCloudflaredReachable(
               code6 !== 'NODATA' &&
               code6 !== 'ESERVFAIL'
             ) {
-              await sleepWithAbort(1500, signal);
-              break;
+              if (await resolveViaCloudflareDoh(hostname, signal)) {
+                break;
+              }
             }
           }
         } else if (code !== 'ESERVFAIL') {
-          await sleepWithAbort(1500, signal);
-          break;
+          if (await resolveViaCloudflareDoh(hostname, signal)) {
+            break;
+          }
         }
       }
       await sleepWithAbort(retryIntervalMs, signal);
@@ -426,7 +676,7 @@ export async function waitForCloudflaredReachable(
         signal: probeSignal,
       });
       await res.body?.cancel().catch(() => {});
-      if (res.status === 401 || (res.status >= 200 && res.status < 500)) {
+      if (res.status === 401 || (res.status >= 200 && res.status < 400) || res.status === 403) {
         return;
       }
     } catch {
@@ -444,9 +694,10 @@ export async function waitForCloudflaredReachable(
  * Priority order:
  * 1. Configured `publicUrl`
  * 2. Custom `tunnelCommand`
- * 3. `cloudflared` quick tunnel
+ * 3. `cloudflared` quick tunnel (with automatic managed install, verification & retry)
  * 4. Injected `resolveExternalUri` (non-loopback only)
- * 5. `unavailable` (`provider: 'none'`)
+ * 5. Built-in non-interactive OpenSSH reverse tunnel fallback (`localhost.run`)
+ * 6. `error` / `unavailable` (`provider: 'none'`)
  *
  * Zero runtime `vscode` imports.
  */
@@ -455,8 +706,9 @@ export class TunnelManager {
   private readonly hasCustomSpawn: boolean;
   private readonly resolveExternalUri?: (localUrl: string) => Promise<string | undefined>;
   private readonly ensureManagedCloudflared?: (
-    onProgress: (p: { stage: 'downloading' | 'extracting'; percent?: number }) => void,
-    signal: AbortSignal
+    onProgress: (p: { stage: 'downloading' | 'extracting' | 'verifying'; percent?: number }) => void,
+    signal: AbortSignal,
+    options?: { force?: boolean }
   ) => Promise<string | undefined>;
   private readonly waitForTunnelReady?: (baseUrl: string, signal: AbortSignal) => Promise<void>;
   private readonly existsSync: (filePath: string) => boolean;
@@ -557,93 +809,230 @@ export class TunnelManager {
       const substituted = tunnelCommand
         .replaceAll('{port}', String(options.port))
         .replaceAll('{localUrl}', localUrl);
+      const isSshTunnelCmd = /\b(?:localhost\.run|pinggy\.io)\b/i.test(substituted);
       return this.startSpawnedTunnel({
         gen,
         provider: 'customCommand',
         command: substituted,
         args: [],
         spawnOptions: { shell: true, stdio: ['ignore', 'pipe', 'pipe'], env: this.env },
+        urlExtractor: isSshTunnelCmd
+          ? (t, reqTerm) => extractSshTunnelUrl(t, { requireTerminated: reqTerm })
+          : undefined,
         token: options.token,
       });
     }
 
     // 3. Auto-detected or managed cloudflared quick tunnel
-    let cloudflaredBin = resolveCloudflaredBinary(options.cloudflaredPath, {
-      existsSync: this.existsSync,
-      env: this.env,
-      platform: this.platform,
-      managedPath: options.managedCloudflaredPath,
-    });
     const trimmedCloudflared = options.cloudflaredPath?.trim() ?? '';
     const isDefaultCloudflared =
       !trimmedCloudflared ||
       trimmedCloudflared === 'cloudflared' ||
       trimmedCloudflared === 'cloudflared.exe';
     let downloadError: string | undefined;
+    let cloudflaredError: string | undefined;
 
-    if (
-      !cloudflaredBin &&
-      isDefaultCloudflared &&
-      options.autoInstallCloudflared !== false &&
-      this.ensureManagedCloudflared
-    ) {
+    const runManagedInstall = async (
+      force: boolean,
+      emitInitialState: boolean
+    ): Promise<string | undefined> => {
+      if (!this.ensureManagedCloudflared) {
+        return undefined;
+      }
       const ac = new AbortController();
       this.downloadAbort = ac;
-      this.setState({
-        status: 'downloading',
-        provider: 'cloudflared',
-        progress: {
-          stage: 'downloading',
-          message: 'Downloading built-in cloudflared…',
-        },
-      });
+      if (emitInitialState) {
+        this.setState({
+          status: 'downloading',
+          provider: 'cloudflared',
+          progress: {
+            stage: 'downloading',
+            message: force
+              ? 'Reinstalling built-in cloudflared…'
+              : 'Downloading built-in cloudflared…',
+          },
+        });
+      }
       try {
-        const installedPath = await this.ensureManagedCloudflared((p) => {
-          if (gen !== this.generation) return;
-          const message =
-            p.stage === 'extracting'
-              ? 'Extracting built-in cloudflared…'
-              : p.percent !== undefined
-                ? `Downloading built-in cloudflared (${p.percent}%)…`
-                : 'Downloading built-in cloudflared…';
-          this.setState({
-            status: 'downloading',
-            provider: 'cloudflared',
-            progress: {
-              stage: p.stage,
-              percent: p.percent,
-              message,
-            },
-          });
-        }, ac.signal);
+        const installedPath = await this.ensureManagedCloudflared(
+          (p) => {
+            if (gen !== this.generation) return;
+            const message =
+              p.stage === 'verifying'
+                ? 'Verifying built-in cloudflared…'
+                : p.stage === 'extracting'
+                  ? 'Extracting built-in cloudflared…'
+                  : p.percent !== undefined
+                    ? `Downloading built-in cloudflared (${p.percent}%)…`
+                    : 'Downloading built-in cloudflared…';
+            this.setState({
+              status: 'downloading',
+              provider: 'cloudflared',
+              progress: {
+                stage: p.stage,
+                percent: p.percent,
+                message,
+              },
+            });
+          },
+          ac.signal,
+          force ? { force: true } : undefined
+        );
         if (gen !== this.generation) {
-          return this.getState();
+          return undefined;
         }
-        if (installedPath) {
-          cloudflaredBin = installedPath;
-        }
+        return installedPath;
       } catch (err) {
-        if (gen !== this.generation) {
-          return this.getState();
+        if (gen === this.generation) {
+          downloadError = err instanceof Error ? err.message : String(err);
         }
-        downloadError = err instanceof Error ? err.message : String(err);
+        return undefined;
       } finally {
         if (this.downloadAbort === ac) {
           this.downloadAbort = undefined;
         }
       }
+    };
+
+    let cloudflaredBin: string | undefined;
+    if (options.forceInstallCloudflared && isDefaultCloudflared && this.ensureManagedCloudflared) {
+      cloudflaredBin = await runManagedInstall(true, true);
+      if (gen !== this.generation) {
+        return this.getState();
+      }
     }
 
-    if (cloudflaredBin) {
+    if (!cloudflaredBin) {
+      cloudflaredBin = resolveCloudflaredBinary(options.cloudflaredPath, {
+        existsSync: this.existsSync,
+        env: this.env,
+        platform: this.platform,
+        managedPath: options.managedCloudflaredPath,
+      });
+    }
+
+    if (
+      cloudflaredBin &&
+      cloudflaredBin === options.managedCloudflaredPath &&
+      isDefaultCloudflared &&
+      options.autoInstallCloudflared !== false &&
+      this.ensureManagedCloudflared
+    ) {
+      const verifiedPath = await runManagedInstall(false, false);
+      if (gen !== this.generation) {
+        return this.getState();
+      }
+      cloudflaredBin = verifiedPath;
+    } else if (
+      !cloudflaredBin &&
+      isDefaultCloudflared &&
+      options.autoInstallCloudflared !== false &&
+      this.ensureManagedCloudflared
+    ) {
+      cloudflaredBin = await runManagedInstall(false, true);
+      if (gen !== this.generation) {
+        return this.getState();
+      }
+    }
+
+    const tryCloudflared = (
+      binPath: string,
+      suppressErrorState: boolean,
+      opts: { ipV4Only?: boolean; autoProtocol?: boolean } = {}
+    ) => {
+      const args = ['tunnel', '--url', localUrl];
+      if (!opts.autoProtocol) {
+        args.push('--protocol', 'http2');
+      }
+      if (opts.ipV4Only) {
+        args.push('--edge-ip-version', '4');
+      }
+      args.push('--no-autoupdate');
       return this.startSpawnedTunnel({
         gen,
         provider: 'cloudflared',
-        command: cloudflaredBin,
-        args: ['tunnel', '--url', localUrl, '--protocol', 'http2', '--no-autoupdate'],
+        command: binPath,
+        args,
         spawnOptions: { shell: false, stdio: ['ignore', 'pipe', 'pipe'], env: this.env },
         urlPattern: CLOUDFLARED_URL_REGEX,
         token: options.token,
+        suppressErrorState,
       });
+    };
+
+    if (cloudflaredBin) {
+      const canFallbackAfterCf =
+        Boolean(this.resolveExternalUri) ||
+        Boolean(options.autoSshFallback) ||
+        Boolean(
+          options.managedCloudflaredPath &&
+            cloudflaredBin !== options.managedCloudflaredPath &&
+            isDefaultCloudflared &&
+            options.autoInstallCloudflared !== false &&
+            this.ensureManagedCloudflared
+        );
+      const cfStartedAt = Date.now();
+      let lastTriedCloudflaredBin = cloudflaredBin;
+      let cfResult = await tryCloudflared(cloudflaredBin, canFallbackAfterCf);
+      if (gen !== this.generation || cfResult.status === 'connected') {
+        return cfResult.status === 'connected' ? cfResult : this.getState();
+      }
+
+      // If a system/PATH cloudflared binary failed (e.g. broken or wrong-arch binary),
+      // auto-install and retry with the extension's managed binary (and IPv4 fallback in production).
+      if (
+        cfResult.status === 'error' &&
+        options.managedCloudflaredPath &&
+        cloudflaredBin !== options.managedCloudflaredPath &&
+        isDefaultCloudflared &&
+        options.autoInstallCloudflared !== false &&
+        this.ensureManagedCloudflared
+      ) {
+        if (!this.hasCustomSpawn) {
+          await new Promise((r) => setTimeout(r, 1_200));
+          if (gen !== this.generation) {
+            return this.getState();
+          }
+        }
+        const managedBin = await runManagedInstall(false, true);
+        if (gen !== this.generation) {
+          return this.getState();
+        }
+        if (managedBin) {
+          lastTriedCloudflaredBin = managedBin;
+          cfResult = await tryCloudflared(
+            managedBin,
+            true,
+            this.hasCustomSpawn ? {} : { ipV4Only: true }
+          );
+          if (gen !== this.generation || cfResult.status === 'connected') {
+            return cfResult.status === 'connected' ? cfResult : this.getState();
+          }
+        }
+      }
+
+      if (
+        !this.hasCustomSpawn &&
+        cfResult.status === 'error' &&
+        Date.now() - cfStartedAt < 12_000 &&
+        !/x509:|certificate|tls:/i.test(cfResult.error ?? '')
+      ) {
+        await new Promise((r) => setTimeout(r, 1_800));
+        if (gen !== this.generation) {
+          return this.getState();
+        }
+        cfResult = await tryCloudflared(lastTriedCloudflaredBin, canFallbackAfterCf, {
+          ipV4Only: true,
+          autoProtocol: true,
+        });
+        if (gen !== this.generation || cfResult.status === 'connected') {
+          return cfResult.status === 'connected' ? cfResult : this.getState();
+        }
+      }
+
+      if (cfResult.status === 'error') {
+        cloudflaredError = cfResult.error;
+      }
     }
 
     // 4. Injected VS Code remote external URI (accepted ONLY if non-loopback)
@@ -669,7 +1058,7 @@ export class TunnelManager {
           }
         }
       } catch {
-        // Fall through to unavailable
+        // Fall through to SSH fallback / unavailable
       }
     }
 
@@ -677,7 +1066,116 @@ export class TunnelManager {
       return this.getState();
     }
 
-    // 5. Unavailable
+    // 5. Automatic built-in non-interactive OpenSSH reverse tunnel fallback (localhost.run -> port-443 pinggy.io)
+    let sshError: string | undefined;
+    if (options.autoSshFallback === true) {
+      const sshBin = resolveSshBinary({
+        existsSync: this.existsSync,
+        env: this.env,
+        platform: this.platform,
+      });
+      if (sshBin) {
+        this.setState({
+          status: 'connecting',
+          provider: 'ssh',
+          progress: {
+            stage: 'connecting',
+            message: cloudflaredError
+              ? 'Cloudflare tunnel unreachable — auto-connecting built-in SSH tunnel…'
+              : 'Connecting built-in SSH tunnel…',
+          },
+        });
+        if (options.sshKnownHostsPath && !this.hasCustomSpawn) {
+          try {
+            fs.mkdirSync(path.dirname(options.sshKnownHostsPath), { recursive: true });
+          } catch {
+            // Ignore directory creation errors
+          }
+        }
+        const sshTimeoutMs = Math.min(this.startupTimeoutMs, 18_000);
+        const sshSpawnEnv = {
+          ...this.env,
+          SSH_ASKPASS: '',
+          SSH_ASKPASS_REQUIRE: 'never',
+        };
+        const sshExtractor = (text: string, requireTerminated: boolean) =>
+          extractSshTunnelUrl(text, { requireTerminated });
+
+        const sshResult = await this.startSpawnedTunnel({
+          gen,
+          provider: 'ssh',
+          command: sshBin,
+          args: buildNonInteractiveSshArgs(options.port, options.sshKnownHostsPath, 'localhost.run'),
+          spawnOptions: {
+            shell: false,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            env: sshSpawnEnv,
+          },
+          urlExtractor: sshExtractor,
+          startupTimeoutOverrideMs: sshTimeoutMs,
+          token: options.token,
+          suppressErrorState: true,
+        });
+        if (gen !== this.generation || sshResult.status === 'connected') {
+          return sshResult.status === 'connected' ? sshResult : this.getState();
+        }
+
+        const primarySshError = sshResult.status === 'error' ? sshResult.error : undefined;
+
+        this.setState({
+          status: 'connecting',
+          provider: 'ssh',
+          progress: {
+            stage: 'connecting',
+            message: 'Primary SSH tunnel failed — trying port-443 SSH tunnel (pinggy.io)…',
+          },
+        });
+
+        const pinggyResult = await this.startSpawnedTunnel({
+          gen,
+          provider: 'ssh',
+          command: sshBin,
+          args: buildNonInteractiveSshArgs(options.port, options.sshKnownHostsPath, 'pinggy'),
+          spawnOptions: {
+            shell: false,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            env: sshSpawnEnv,
+          },
+          urlExtractor: sshExtractor,
+          startupTimeoutOverrideMs: sshTimeoutMs,
+          token: options.token,
+          suppressErrorState: true,
+        });
+        if (gen !== this.generation || pinggyResult.status === 'connected') {
+          return pinggyResult.status === 'connected' ? pinggyResult : this.getState();
+        }
+
+        const secondarySshError = pinggyResult.status === 'error' ? pinggyResult.error : undefined;
+        if (primarySshError && secondarySshError) {
+          sshError = `${primarySshError} Port-443 SSH fallback also failed: ${secondarySshError}`;
+        } else {
+          sshError = primarySshError ?? secondarySshError;
+        }
+      }
+    }
+
+    if (gen !== this.generation) {
+      return this.getState();
+    }
+
+    if (cloudflaredError || sshError) {
+      const combinedError =
+        cloudflaredError && sshError
+          ? `${cloudflaredError} Built-in SSH fallback also failed: ${sshError}`
+          : (cloudflaredError ?? sshError);
+      return this.setState({
+        status: 'error',
+        provider: cloudflaredError ? 'cloudflared' : 'ssh',
+        error: combinedError,
+      });
+    }
+
+    // 6. Unavailable
     return this.setState({
       status: 'unavailable',
       provider: 'none',
@@ -733,14 +1231,29 @@ export class TunnelManager {
 
   private async startSpawnedTunnel(params: {
     gen: number;
-    provider: 'customCommand' | 'cloudflared';
+    provider: 'customCommand' | 'cloudflared' | 'ssh';
     command: string;
     args: readonly string[];
     spawnOptions: SpawnOptions;
     urlPattern?: RegExp;
+    urlExtractor?: (text: string, requireTerminated: boolean) => string | undefined;
+    startupTimeoutOverrideMs?: number;
     token: string;
+    suppressErrorState?: boolean;
   }): Promise<RemoteTunnelState> {
-    const { gen, provider, command, args, spawnOptions, urlPattern, token } = params;
+    const {
+      gen,
+      provider,
+      command,
+      args,
+      spawnOptions,
+      urlPattern,
+      urlExtractor,
+      startupTimeoutOverrideMs,
+      token,
+      suppressErrorState = false,
+    } = params;
+    const effectiveStartupTimeoutMs = startupTimeoutOverrideMs ?? this.startupTimeoutMs;
     this.setState({ status: 'connecting', provider });
 
     let proc: TunnelSpawnedProcess;
@@ -748,11 +1261,12 @@ export class TunnelManager {
       proc = this.spawnProcess(command, args, spawnOptions);
     } catch (err) {
       if (gen !== this.generation) return this.getState();
-      return this.setState({
+      const errState: RemoteTunnelState = {
         status: 'error',
         provider,
         error: err instanceof Error ? err.message : `Failed to start ${provider} tunnel.`,
-      });
+      };
+      return suppressErrorState ? errState : this.setState(errState);
     }
 
     this.activeProcess = proc;
@@ -760,11 +1274,16 @@ export class TunnelManager {
     let settled = false;
     let urlMatched = false;
     let connected = false;
+    let edgeRegistered = false;
     let stdoutBuffer = '';
     let stderrBuffer = '';
+    let diagnosticLog = '';
+    let onEdgeRegistered: (() => void) | undefined;
 
     return new Promise<RemoteTunnelState>((resolve) => {
       let exitCloseTimer: NodeJS.Timeout | undefined;
+      let readinessDeadlineTimer: NodeJS.Timeout | undefined;
+      let edgeGraceTimer: NodeJS.Timeout | undefined;
       let readinessAc: AbortController | undefined;
 
       const cleanupStartupListeners = () => {
@@ -773,6 +1292,15 @@ export class TunnelManager {
           clearTimeout(exitCloseTimer);
           exitCloseTimer = undefined;
         }
+        if (readinessDeadlineTimer !== undefined) {
+          clearTimeout(readinessDeadlineTimer);
+          readinessDeadlineTimer = undefined;
+        }
+        if (edgeGraceTimer !== undefined) {
+          clearTimeout(edgeGraceTimer);
+          edgeGraceTimer = undefined;
+        }
+        onEdgeRegistered = undefined;
         if (readinessAc) {
           if (this.readinessAbort === readinessAc) {
             this.readinessAbort = undefined;
@@ -797,13 +1325,13 @@ export class TunnelManager {
           resolve(this.getState());
           return;
         }
-        resolve(
-          this.setState({
-            status: 'error',
-            provider,
-            error: message,
-          })
-        );
+        const enriched = summarizeTunnelFailure(provider, message, diagnosticLog, edgeRegistered);
+        const errState: RemoteTunnelState = {
+          status: 'error',
+          provider,
+          error: enriched,
+        };
+        resolve(suppressErrorState ? errState : this.setState(errState));
       };
 
       const markConnected = (foundUrl: string) => {
@@ -824,7 +1352,9 @@ export class TunnelManager {
 
       const tryResolveUrl = (text: string, requireTerminated: boolean): boolean => {
         if (settled || urlMatched || gen !== this.generation) return false;
-        const foundUrl = extractExternalUrlFromOutput(text, urlPattern, { requireTerminated });
+        const foundUrl = urlExtractor
+          ? urlExtractor(text, requireTerminated)
+          : extractExternalUrlFromOutput(text, urlPattern, { requireTerminated });
         if (!foundUrl) return false;
         try {
           appendTokenToUrl(foundUrl, this.currentToken || token);
@@ -833,15 +1363,14 @@ export class TunnelManager {
         }
 
         urlMatched = true;
-        const readinessFn =
-          provider === 'cloudflared'
-            ? (this.waitForTunnelReady ??
-              (!this.hasCustomSpawn
-                ? (url: string, sig: AbortSignal) => waitForCloudflaredReachable(url, sig)
-                : undefined))
-            : undefined;
+        clearTimeout(timeoutId);
 
-        if (!readinessFn) {
+        const customReadinessFn =
+          provider === 'cloudflared' ? this.waitForTunnelReady : undefined;
+        const useBuiltInReadiness =
+          provider === 'cloudflared' && !customReadinessFn && !this.hasCustomSpawn;
+
+        if (!customReadinessFn && !useBuiltInReadiness) {
           markConnected(foundUrl);
           return true;
         }
@@ -858,38 +1387,96 @@ export class TunnelManager {
           },
         });
 
-        void readinessFn(foundUrl, ac.signal).then(
-          () => {
-            if (settled) {
-              return;
+        if (customReadinessFn) {
+          readinessDeadlineTimer = setTimeout(() => {
+            failStartup(`${provider} tunnel timed out waiting for reachability.`);
+          }, this.startupTimeoutMs);
+          readinessDeadlineTimer.unref?.();
+
+          void customReadinessFn(foundUrl, ac.signal).then(
+            () => {
+              if (settled) return;
+              if (gen !== this.generation) {
+                settled = true;
+                cleanupStartupListeners();
+                resolve(this.getState());
+                return;
+              }
+              if (ac.signal.aborted) return;
+              markConnected(foundUrl);
+            },
+            (err) => {
+              if (settled) return;
+              if (gen !== this.generation) {
+                settled = true;
+                cleanupStartupListeners();
+                resolve(this.getState());
+                return;
+              }
+              if (ac.signal.aborted) return;
+              failStartup(
+                err instanceof Error ? err.message : `${provider} tunnel failed reachability check.`
+              );
             }
+          );
+          return true;
+        }
+
+        const scheduleEdgeGrace = () => {
+          if (settled || edgeGraceTimer !== undefined) return;
+          edgeGraceTimer = setTimeout(() => {
+            if (!settled && gen === this.generation) {
+              markConnected(foundUrl);
+            }
+          }, DEFAULT_EDGE_HAIRPIN_GRACE_MS);
+          edgeGraceTimer.unref?.();
+        };
+
+        if (edgeRegistered) {
+          scheduleEdgeGrace();
+        } else {
+          onEdgeRegistered = scheduleEdgeGrace;
+        }
+
+        readinessDeadlineTimer = setTimeout(() => {
+          if (settled) return;
+          if (edgeRegistered && gen === this.generation) {
+            markConnected(foundUrl);
+          } else {
+            failStartup(
+              `${provider} tunnel failed reachability check within ${Math.round(DEFAULT_READINESS_TIMEOUT_MS / 1000)}s.`
+            );
+          }
+        }, DEFAULT_READINESS_TIMEOUT_MS);
+        readinessDeadlineTimer.unref?.();
+
+        void waitForCloudflaredReachable(foundUrl, ac.signal).then(
+          () => {
+            if (settled) return;
             if (gen !== this.generation) {
               settled = true;
               cleanupStartupListeners();
               resolve(this.getState());
               return;
             }
-            if (ac.signal.aborted) {
-              return;
-            }
+            if (ac.signal.aborted) return;
             markConnected(foundUrl);
           },
           (err) => {
-            if (settled) {
-              return;
-            }
+            if (settled || ac.signal.aborted) return;
             if (gen !== this.generation) {
               settled = true;
               cleanupStartupListeners();
               resolve(this.getState());
               return;
             }
-            if (ac.signal.aborted) {
-              return;
+            if (edgeRegistered) {
+              scheduleEdgeGrace();
+            } else {
+              failStartup(
+                err instanceof Error ? err.message : `${provider} tunnel failed reachability check.`
+              );
             }
-            failStartup(
-              err instanceof Error ? err.message : `${provider} tunnel failed reachability check.`
-            );
           }
         );
 
@@ -897,13 +1484,30 @@ export class TunnelManager {
       };
 
       const timeoutId = setTimeout(() => {
-        failStartup(`${provider} tunnel timed out after ${Math.round(this.startupTimeoutMs / 1000)}s.`);
-      }, this.startupTimeoutMs);
+        failStartup(`${provider} tunnel timed out after ${Math.round(effectiveStartupTimeoutMs / 1000)}s.`);
+      }, effectiveStartupTimeoutMs);
       timeoutId.unref?.();
 
       const processStreamChunk = (stream: 'stdout' | 'stderr', chunk: Buffer | string) => {
-        if (gen !== this.generation || settled || urlMatched) return;
+        if (gen !== this.generation || settled) return;
         const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+        const stripped = stripAnsiCodes(text);
+        if (stripped) {
+          diagnosticLog += stripped;
+          if (diagnosticLog.length > 8_192) {
+            diagnosticLog = diagnosticLog.slice(-8_192);
+          }
+          if (
+            provider === 'cloudflared' &&
+            !edgeRegistered &&
+            CLOUDFLARED_EDGE_REGISTERED_REGEX.test(diagnosticLog.slice(-1024))
+          ) {
+            edgeRegistered = true;
+            onEdgeRegistered?.();
+          }
+        }
+        if (urlMatched) return;
+
         let buf = (stream === 'stdout' ? stdoutBuffer : stderrBuffer) + text;
         if (buf.length > 32_768) {
           buf = buf.slice(-16_384);
@@ -995,7 +1599,6 @@ export class TunnelManager {
               failStartup(`${provider} tunnel ${reason} before connecting.`);
             }
           }, 25);
-          exitCloseTimer.unref?.();
           return;
         }
         if (connected && gen === this.generation) {
