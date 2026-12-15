@@ -240,6 +240,13 @@ export class ProjectTerminals implements vscode.Disposable {
     return !!projectId && this.identify(terminal)?.project === projectKey(projectId);
   }
 
+  close(sessionId: string): boolean {
+    const entry = this.live().find(({ record }) => record.id === sessionId);
+    if (!entry) return false;
+    entry.terminal.dispose();
+    return true;
+  }
+
   async rename(projectId: string, sessionId: string, name: string): Promise<void> {
     const session = this.forProject(projectId).find(({ record }) => record.id === sessionId);
     if (!session) throw new Error('The terminal has closed or could not be restored.');
@@ -622,8 +629,10 @@ export class ProjectTerminals implements vscode.Disposable {
         const recovered = this.recovered.get(terminal);
         let source = this.editorGroup(terminal);
         if (record.titlePinned && !recovered?.restoreName && source === destination) continue;
-        if (!this.hasUniqueTitle(terminal)) continue;
-        if (!record.titlePinned || recovered?.restoreName) {
+        // Nếu terminal bị trùng tên (ví dụ "bash"), vẫn cho đặt lại tên riêng nếu record.name chưa bị dùng
+        const canRenameUnique = !vscode.window.terminals.some((other) => other !== terminal && other.name === record.name);
+        if (!this.hasUniqueTitle(terminal) && (!canRenameUnique || (!recovered && !this.identify(terminal)))) continue;
+        if (!record.titlePinned || recovered?.restoreName || !this.hasUniqueTitle(terminal)) {
           usedPanel ||= !source;
           terminal.show(true);
           if (await this.waitFor(terminal, () => vscode.window.activeTerminal === terminal, 'recover the session')) {

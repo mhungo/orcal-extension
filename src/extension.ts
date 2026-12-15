@@ -42,6 +42,7 @@ import { RemoteConnectController } from './remoteConnect';
 import type { RemoteActionHandlers, RemoteTerminalKey } from './remoteTypes';
 import {
   parseUriList,
+  isImagePath,
   quotePathForShell,
   readClipboardImageToFile,
   saveDroppedImageBuffer,
@@ -1077,7 +1078,8 @@ export function activate(context: vscode.ExtensionContext): void {
           {
             label: 'Start / Resume AI Agent (Claude, Codex, Agy)…',
             action: 'pickAgent'
-          }
+          },
+          { label: 'Close Terminal', action: 'close' }
         ];
     const choice = await vscode.window.showQuickPick(options, { title: session.name });
     if (choice?.action === 'reopen') await layout(() => select(folder, { terminal: { sessionId, reopen: true } }));
@@ -1091,6 +1093,7 @@ export function activate(context: vscode.ExtensionContext): void {
       scheduleAgentProbe();
     }
     if (choice?.action === 'forget') await layout(() => terminals.forgetUnavailable(id, sessionId));
+    if (choice?.action === 'close') await layout(async () => { terminals.close(sessionId); });
     if (choice?.action === 'color') {
       await layout(async () => {
         await select(folder, { terminal: { sessionId } });
@@ -1244,6 +1247,54 @@ export function activate(context: vscode.ExtensionContext): void {
   }
 
   context.subscriptions.push(followTerminalBottom());
+
+  // Tự động bắt trường hợp thả ảnh thẳng vào Terminal Editor mà không giữ Shift
+  // (VS Code tự mở tab Image Preview ngay cạnh terminal): đóng tab ảnh và dán link vào terminal.
+  const lastActiveTabByGroup = new Map<number, vscode.Tab | undefined>();
+  const syncActiveTabsSnapshot = () => {
+    for (const group of vscode.window.tabGroups.all) {
+      lastActiveTabByGroup.set(group.viewColumn, group.activeTab);
+    }
+  };
+  syncActiveTabsSnapshot();
+  context.subscriptions.push(
+    vscode.window.tabGroups.onDidChangeTabGroups(syncActiveTabsSnapshot),
+    vscode.window.tabGroups.onDidChangeTabs((event) => {
+      if (readDropBehavior() === 'off' || !event.opened.length) {
+        syncActiveTabsSnapshot();
+        return;
+      }
+      const openedImageTabs: Array<{ tab: vscode.Tab; uri: vscode.Uri; prevTab: vscode.Tab }> = [];
+      for (const tab of event.opened) {
+        const prevTab = lastActiveTabByGroup.get(tab.group.viewColumn);
+        if (!(prevTab?.input instanceof vscode.TabInputTerminal)) continue;
+        let uri: vscode.Uri | undefined;
+        if (tab.input instanceof vscode.TabInputCustom && tab.input.viewType === 'imagePreview.previewEditor') {
+          uri = tab.input.uri;
+        } else if (tab.input instanceof vscode.TabInputText && isImagePath(tab.input.uri.fsPath)) {
+          uri = tab.input.uri;
+        }
+        if (uri && uri.scheme === 'file') {
+          openedImageTabs.push({ tab, uri, prevTab });
+        }
+      }
+      if (!openedImageTabs.length) {
+        syncActiveTabsSnapshot();
+        return;
+      }
+      void run(async () => {
+        for (const item of openedImageTabs) {
+          const targetTerminal = terminals.terminalForTab(item.prevTab) ?? vscode.window.activeTerminal;
+          await vscode.window.tabGroups.close(item.tab, true);
+          if (targetTerminal) {
+            terminals.sendPaths(targetTerminal, [item.uri.fsPath], { focus: true });
+            vscode.window.setStatusBarMessage(`$(terminal) Inserted image link into ${targetTerminal.name}`, 3000);
+          }
+        }
+        syncActiveTabsSnapshot();
+      });
+    })
+  );
 
   context.subscriptions.push(
     files,
